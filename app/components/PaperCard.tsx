@@ -1,11 +1,12 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { Paper } from "../api/search/route";
 import type { RelatedPaper } from "../api/citations/route";
 import { ALLOWED_LIMITS, DEFAULT_LIMIT, type RelatedPapersLimit } from "../api/related-papers-limit";
 import { DEFAULT_SORT_BY, SORT_BY_LABELS, type SortBy } from "../api/related-papers-sort";
 import { extractArxivId } from "../lib/arxiv-id";
+import { extractKeywords } from "../lib/keywords";
 import { RelationMap } from "./RelationMap";
 
 function LimitSelect({
@@ -196,6 +197,7 @@ export function PaperCard({
   onSelectPaper: (title: string) => void;
 }) {
   const arxivId = extractArxivId(paper.id);
+  const keywords = useMemo(() => extractKeywords(paper.summary), [paper.summary]);
 
   const [citationsLimit, setCitationsLimit] = useState<RelatedPapersLimit>(DEFAULT_LIMIT);
   const [citationsSortBy, setCitationsSortBy] = useState<SortBy>(DEFAULT_SORT_BY);
@@ -239,6 +241,24 @@ export function PaperCard({
         {paper.authors.join(", ")} ・ {new Date(paper.published).toLocaleDateString("ja-JP")}
       </p>
       <p className="mt-3 text-sm leading-6 text-zinc-700 dark:text-zinc-300">{paper.summary}</p>
+
+      {keywords.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {keywords.map((k) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => onSelectPaper(k)}
+              className="rounded-full bg-zinc-100 px-2 py-0.5 text-xs text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
+            >
+              {k}
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="mt-1 text-xs text-zinc-400 dark:text-zinc-500">
+        キーワードはabstractの単語頻度から抽出（LLM未使用）。AI要約機能は設計中で未実装です。
+      </p>
 
       <div className="mt-3 flex flex-wrap items-center gap-4">
         <button
