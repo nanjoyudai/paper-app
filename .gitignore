@@ -43,3 +43,8 @@ next-env.d.ts
 
 # claude code local settings
 .claude/settings.local.json
+
+# auto-installed agent skill tooling (not part of the app)
+.agents/
+.claude/skills/
+skills-lock.json
