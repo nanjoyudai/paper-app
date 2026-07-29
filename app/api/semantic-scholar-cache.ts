@@ -6,6 +6,11 @@ const STALE_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 // Semantic Scholarの無認証プールは概ね秒1リクエスト程度と言われているため、
 // 上流への実リクエストはこの間隔を空けて直列に送る（arxiv-client.tsと同じ考え方）。
 const MIN_INTERVAL_MS = 1100;
+// 429時の追加リトライ回数（初回リクエストは含めない）。Vercelのサーバーレス関数の
+// 実行時間上限（Hobbyプランで既定10秒）を超えないよう、合計待ち時間を抑える。
+const MAX_RETRIES_ON_429 = 2;
+const BASE_BACKOFF_MS = 700;
+const MAX_BACKOFF_MS = 4000;
 
 type CacheEntry = {
   expiresAt: number;
@@ -41,6 +46,21 @@ async function throttle<T>(task: () => Promise<T>): Promise<T> {
   }
 }
 
+// 429時の待ち時間を計算する。Retry-Afterヘッダーがあれば優先し、なければ
+// 指数バックオフ（+ジッター）を使う。
+function backoffDelayMs(attempt: number, retryAfterHeader: string | null): number {
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(seconds * 1000, MAX_BACKOFF_MS);
+    }
+  }
+
+  const exponential = BASE_BACKOFF_MS * 2 ** attempt;
+  const jitter = Math.random() * BASE_BACKOFF_MS;
+  return Math.min(exponential + jitter, MAX_BACKOFF_MS);
+}
+
 async function fetchFresh(url: string): Promise<{ status: number; data: unknown }> {
   const apiKey = process.env.SEMANTIC_SCHOLAR_API_KEY;
   const headers: HeadersInit = apiKey ? { "x-api-key": apiKey } : {};
@@ -51,10 +71,10 @@ async function fetchFresh(url: string): Promise<{ status: number; data: unknown 
   );
 
   // Unauthenticated requests share a very small global rate limit, so a 429
-  // here doesn't necessarily mean *we* sent too many requests. One short
-  // retry smooths over transient bursts without hammering the API.
-  if (response.status === 429) {
-    await sleep(1500);
+  // here doesn't necessarily mean *we* sent too many requests. Retry a few
+  // times with exponential backoff to smooth over transient bursts.
+  for (let attempt = 0; attempt < MAX_RETRIES_ON_429 && response.status === 429; attempt++) {
+    await sleep(backoffDelayMs(attempt, response.headers.get("retry-after")));
     response = await throttle(() => fetch(url, { headers, next: { revalidate: revalidateSeconds } }));
   }
 

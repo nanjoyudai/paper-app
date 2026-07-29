@@ -17,10 +17,15 @@ arXivに公開されている論文をキーワードで検索し、タイトル
   - [arXiv API](https://info.arxiv.org/help/api/index.html)（APIキー不要のXML/Atomフィード） — 論文検索
   - [Semantic Scholar Academic Graph API](https://api.semanticscholar.org/api-docs/graph)（APIキー不要、無認証は低レート制限） — 引用関係の取得
   - [Semantic Scholar Recommendations API](https://api.semanticscholar.org/api-docs/recommendations)（同上） — 類似論文のおすすめ
+- DBキャッシュ層（Phase 1で追加）:
+  - [Neon](https://neon.tech)（サーバーレスPostgres、無料枠あり） — `papers`/`authors`/`paper_authors`/`citations`/`recommendations`テーブル
+  - [`@neondatabase/serverless`](https://github.com/neondatabase/serverless) — HTTP fetchベースのドライバ（Vercelのサーバーレス関数はTCPコネクションを保持できないため、コネクションプールではなくHTTPドライバを採用）
+  - [Drizzle ORM](https://orm.drizzle.team) / [drizzle-kit](https://orm.drizzle.team/kit-docs/overview) — スキーマ定義・型付きクエリ・差分マイグレーションSQLの生成
 
 ## 設計方針
 
 - **arXiv APIへのリクエストはサーバー側で行う。** arXiv APIはXML(Atom)を返しCORSの制約もあるため、Next.jsのRoute Handler（`app/api/search/route.ts`）で取得・パースし、JSONにしてクライアントに渡す。フロントから直接arXivを叩かない。
+- **arXivの429にも指数バックオフで1回だけ自動リトライする。** Vercelのサーバーレス関数は他プロジェクトと共有のアウトバウンドIPを使うため、自分のリクエスト頻度が守られていても、同じIPからの合算アクセスでarXiv側の制限に達し429が返ることがある。`app/api/arxiv-client.ts`で`Retry-After`ヘッダー優先・指数バックオフ＋ジッターで1回再試行するようにし、失敗時は実際のステータスコードをサーバーログに残すようにした（従来は成功/失敗しか分からず、429か他の障害か区別できなかった）。
 - **XMLパースには`fast-xml-parser`を使用。** 依存が軽く、素直にオブジェクトへ変換できるため採用。
 - **検索画面はClient Component。** フォーム入力・ローディング・エラー状態を扱うため`app/page.tsx`は`"use client"`にし、`fetch`で自前のAPI Route（`/api/search`）を呼ぶ構成にした。
 - **キーワードは複数入力欄＋AND/OR結合。** 1つの入力欄にスペース区切りで書かせるとarXiv APIのクエリ構文（`AND`/`OR`/`ANDNOT`を明示する必要がある）と食い違うため、キーワードごとに入力欄を分け、`term`パラメータを複数渡してサーバー側で`AND`/`OR`のどちらか一種類の演算子で結合する設計にした。
@@ -34,6 +39,13 @@ arXivに公開されている論文をキーワードで検索し、タイトル
   - **上流への直列リクエスト**: Semantic Scholarの無認証プールは概ね秒1リクエスト程度のため、実際の外部リクエストは最短1.1秒間隔で直列に送るキュー（`arxiv-client.ts`と同じ考え方）を追加した。
   - **429時のstale-on-error**: 新規取得が429などで失敗した場合、期限切れでも古いキャッシュがあればそれを返し、エラーをそのままユーザーに見せないようにした（少し古い情報でもエラー画面よりまし、という判断）。この場合は5分間だけ再試行を控える。
   - **Next.jsのData Cacheも併用**: `fetch`に`next: { revalidate }`を指定し、Vercelのサーバーレス環境でインスタンスをまたいでもキャッシュが多少なりとも効くようにした（自前のメモリキャッシュはインスタンスごとにリセットされてしまうため）。
+- **Postgres（Neon）によるDBキャッシュ層を追加（Phase 1）。** 上記のメモリキャッシュ・Data Cacheはいずれもサーバーレスインスタンスに紐づき、コールドスタートで消える。arXiv検索結果・Semantic Scholarの引用関係/類似論文を`app/lib/db/schema.ts`のテーブル（`papers`/`authors`/`paper_authors`/`citations`/`recommendations`）にupsertして永続化し、TTL内であれば外部APIに一切アクセスせずDBから返すようにした（`app/lib/db/queries.ts`の`getCachedCitations`/`getCachedRecommendations`）。
+  - **HTTPドライバを採用**: Vercelのサーバーレス関数は素のTCPコネクションプールを保持できない（インスタンスごとに使い捨てで、コネクションが枯渇しやすい）ため、TCP接続を張らずfetchでクエリを発行する`@neondatabase/serverless`の`neon-http`ドライバ（`drizzle-orm/neon-http`）を使う。
+  - **DB未設定でも壊れない設計**: `DATABASE_URL`が未設定の場合、`app/lib/db/client.ts`の`getDb()`は`null`を返し、各Route HandlerはDBキャッシュを単にスキップしてこれまで通り外部APIを直接叩く。DB接続自体がエラーになった場合も同様に`catch`でDBキャッシュ不使用にフォールバックし、検索・引用関係・類似論文の機能自体は落ちないようにしている。
+  - **TTLはデータの性質で分けた**: 引用関係・類似論文は`app/lib/db/queries.ts`で7日（`CITATIONS_TTL_MS`/`RECOMMENDATIONS_TTL_MS`）。arXiv側のメタデータ（title/summary/publishedAt）は検索するたびに`upsertSearchResults`で常に最新化するため、明示的なTTLは設けていない。
+  - **引用edgeの一意キーにSemantic ScholarのpaperIdを使う**: `fields`で明示的に指定しなくてもS2 APIは各論文オブジェクトに`paperId`を含めて返してくるため、arXiv IDを持たない引用相手でも安定した一意キーとして使える（`citations`/`recommendations`テーブルのunique制約）。
+  - **マイグレーションは差分SQLファイルとして`drizzle/`配下に保存**: `npm run db:generate`で`schema.ts`との差分から生成し、Gitで履歴管理する。
+  - **429の指数バックオフ**: Semantic ScholarのAPIキー未設定時、429が返ってきた場合のリトライを従来の「1.5秒後に1回だけ」から、`Retry-After`ヘッダー優先・指数バックオフ＋ジッターで最大2回に強化した（`app/api/semantic-scholar-cache.ts`の`backoffDelayMs`）。Vercelのサーバーレス関数の実行時間上限を超えないよう、待ち時間の上限も設けている。
 - **recommendationsは常に上限件数まで一度だけ上流を取得する。** 当初は表示件数（`limit`）をそのままSemantic Scholarへのリクエストにも使っていたため、UIで件数を変えるたびに別クエリとして扱われ、キャッシュが効かず何度も外部APIを叩いていた。`limit`に関わらず常に上限（50件）を1回取得してサーバー側キャッシュに乗せ、実際に返す件数はその後ローカルで切り詰めるように変更した（`app/api/recommendations/route.ts`）。これにより「一度取得した情報を覚えておいて、表示件数や並び替えを変えても外部APIを再度叩かない」を徹底している。
 - **画面側でも取得済みデータを使い回す。** 引用関係・類似論文・関係マップ（後述）は同じ論文の同じ`limit`/`sortBy`のデータを必要とすることが多いため、`PaperCard.tsx`の`useExpandableFetch`に`ensureLoaded`を用意し、同一の組み合わせで既に取得済みならfetchし直さないようにした。
 - **関係マップはSVGで自前実装し、ライブラリは追加しない。** 可視化したいのは「選んだ論文を中心に、先行研究・後続研究・類似論文がつながった星型（ego network）」であり、ノード同士の力学的な配置（force-directed layout）は不要。react-force-graphやCytoscape.jsのような専用ライブラリを入れるとSSR対応やバンドルサイズの考慮が増えるため、素のSVGで実装（`app/components/RelationMap.tsx`）した。縦軸は発表時期（時系列レイアウト）、色は`dataviz` skillの検証済みカテゴリカルパレットから3色（青=引用している論文、緑=引用されている論文、黄=類似論文）を採用し、`app/globals.css`にCSS変数として定義してライト/ダークモードに対応させている。近い時期の論文はグループ化して横に並べ、先行研究/後続研究は選んだ論文の発表時期を表す基準線を絶対に越えないよう配置している（詳細は変更履歴を参照）。
@@ -61,6 +73,7 @@ arXivに公開されている論文をキーワードで検索し、タイトル
   - 引用関係ではなく、Semantic Scholar側のモデルが算出した「似ている論文」を`sortBy`の基準で並べて返す
 - トップページ（`app/page.tsx`）: キーワードを複数追加できる検索フォーム（AND/OR切り替え、並び順選択付き）と、タイトル・著者・公開日・abstract・引用関係／類似論文／関係マップの開閉ボタンを表示する結果一覧（`app/components/PaperCard.tsx`）、および「もっと読み込む」によるページネーション
 - 関係マップ（`app/components/RelationMap.tsx`）: 選んだ論文を中心に、引用している論文・引用されている論文・類似論文をSVGの時系列レイアウト（縦軸＝発表時期、横3レーン）で可視化。近い時期の論文はグループ化して横に並べ、先行研究／後続研究は選んだ論文の発表時期を表す基準線を越えない配置になっている。ノードの大きさは被引用数、色はカテゴリを表す。デスクトップではホバー、タッチデバイスでは1回目のタップで詳細ツールチップを表示し、もう一度クリック/タップするとこのサイト内でその論文を検索、論文名をクリックするとarXivのページへ移動する。
+- Postgres（Neon）DBキャッシュ層（`app/lib/db/`）: arXiv検索結果とSemantic Scholarの引用関係/類似論文をDBにupsertし、TTL内なら外部APIを一切叩かずDBから返す。`DATABASE_URL`未設定時は自動的に無効化され、これまで通り外部APIを直接叩く（後方互換）。詳細は下記「データベースキャッシュ層（Phase 1）」を参照。
 
 ## ディレクトリ構成
 
@@ -69,15 +82,85 @@ app/
   page.tsx                          トップページ（検索フォーム＋結果一覧、Client Component）
   components/PaperCard.tsx          論文1件の表示（引用関係・類似論文・関係マップの開閉を含む、Client Component）
   components/RelationMap.tsx        引用関係・類似論文をSVGで可視化するコンポーネント
-  api/search/route.ts               arXiv APIを叩き、JSONを返すRoute Handler
+  api/search/route.ts               arXiv APIを叩き、JSONを返すRoute Handler（検索結果をDBにもupsertする）
   api/arxiv-client.ts                arXiv APIへのリクエスト間隔制御・キャッシュ・User-Agent付与
-  api/citations/route.ts            Semantic Scholar APIから引用関係を取得するRoute Handler
-  api/recommendations/route.ts      Semantic Scholar APIから類似論文を取得するRoute Handler
-  api/semantic-scholar-cache.ts     Semantic Scholar APIレスポンスの簡易メモリキャッシュ（両Route Handlerで共有）
+  api/citations/route.ts            Semantic Scholar APIから引用関係を取得するRoute Handler（DBキャッシュ優先）
+  api/recommendations/route.ts      Semantic Scholar APIから類似論文を取得するRoute Handler（DBキャッシュ優先）
+  api/semantic-scholar-cache.ts     Semantic Scholar APIレスポンスの簡易メモリキャッシュ・429指数バックオフ（両Route Handlerで共有）
   api/related-papers-limit.ts       引用関係・類似論文の表示件数（5/10/20/50）の共有定義
   api/related-papers-sort.ts        引用関係・類似論文の並び替え条件（被引用数/新しい順/古い順/類似度）の共有定義
   api/require-same-origin.ts        APIルート向けの簡易同一オリジンチェック
+  lib/arxiv-id.ts                   Paper.id（arXiv abs URL）からarXiv IDを取り出す共有関数
+  lib/db/schema.ts                  Drizzleスキーマ定義（papers/authors/paper_authors/citations/recommendations）
+  lib/db/client.ts                  Neon(HTTPドライバ)への遅延接続。DATABASE_URL未設定時はnullを返す
+  lib/db/queries.ts                 DBキャッシュの読み書き（TTL判定、upsert、citations/recommendations変換）
+drizzle/                            drizzle-kit generateで生成した差分マイグレーションSQL（Gitで履歴管理）
+drizzle.config.ts                   drizzle-kitの設定（スキーマの場所・出力先・接続情報）
 ```
+
+## データベースキャッシュ層（Phase 1）
+
+### なぜ追加したか
+
+`app/api/arxiv-client.ts`・`app/api/semantic-scholar-cache.ts`のメモリキャッシュはサーバーレスインスタンスのプロセスメモリ上にしかなく、Vercelでコールドスタートが起きるたびに事実上リセットされる。同じ論文の引用関係・類似論文を開くたびに、インスタンスが変わるだけでSemantic Scholarへ再度アクセスしてしまう可能性があった。これをインスタンスをまたいで永続化するため、Postgres（Neon）にキャッシュを持つようにした。
+
+### スキーマ（`app/lib/db/schema.ts`）
+
+| テーブル | 役割 |
+|---|---|
+| `papers` | arXiv論文のメタデータ（title/summary/publishedAt/link）＋S2由来の`citationCount`・各データの最終取得時刻 |
+| `authors` / `paper_authors` | 著者名と論文の多対多（`position`で著者順を保持） |
+| `citations` | 引用の有向エッジ。`direction`が`reference`（この論文が引用している）か`citation`（この論文を引用している）かを1テーブルで表現。相手側のSemantic Scholar `paperId`を一意キーにする（`fields`に指定しなくてもS2 APIが常に返す値のため、arXiv IDがない相手にも使える） |
+| `recommendations` | 類似論文（Recommendations API）。`rank`でS2が返す類似度順を保持 |
+
+`papers.summary`はnull許容: 引用関係/類似論文経由で先に作られる行（`ensurePaperStub`）にはabstractがなく、arXiv検索でその論文自体を取得したときに初めて埋まる。
+
+### TTL方針
+
+| データ | TTL | 理由 |
+|---|---|---|
+| `papers`のtitle/summary/publishedAt | なし（検索のたびに`upsertSearchResults`で最新化） | arXiv検索は元々レート制限・キャッシュ済みで、追加のTTL管理をする必要性が薄いため |
+| `citations`（引用関係） | 7日（`CITATIONS_TTL_MS`） | 被引用数・引用関係は数日単位でしか変わらない一方、S2の無認証レート制限は厳しいため、長めに設定して外部アクセス自体を減らす |
+| `recommendations`（類似論文） | 7日（`RECOMMENDATIONS_TTL_MS`） | S2モデルの推薦結果自体があまり頻繁に変わらないため |
+
+TTLの判定は`papers.s2FetchedAt`（citations用）・`papers.recommendationsFetchedAt`（recommendations用）を見て行う（`app/lib/db/queries.ts`）。TTL内なら`citations`/`recommendations`テーブルから直接組み立てて返し、Semantic Scholarには一切アクセスしない。
+
+### DB未設定時のフォールバック
+
+`DATABASE_URL`が設定されていない場合、`app/lib/db/client.ts`の`getDb()`が`null`を返し、各Route HandlerはDBキャッシュの読み書きを丸ごとスキップして、Phase 1以前と同じ挙動（外部APIを直接叩く）に戻る。DB接続自体がエラーになった場合も同様に`catch`で握りつぶしてフォールバックするため、DBの設定ミスや障害がアプリ全体を壊すことはない。
+
+### セットアップ手順
+
+1. [Neon](https://neon.tech)で無料プロジェクトを作成する（またはVercel Marketplace経由の「Vercel Postgres」統合でも同じくNeonが使われる）。
+2. Neonのダッシュボードから接続文字列（`postgresql://...`）をコピーする。
+3. `.env.local.example`を`.env.local`にコピーし、`DATABASE_URL`に貼り付ける。
+4. マイグレーションを適用する:
+   ```bash
+   npm run db:migrate
+   ```
+5. 開発サーバーを再起動する（`npm run dev`）。
+
+スキーマを変更した場合は `npm run db:generate` で差分SQLを`drizzle/`に生成し、レビュー後にコミットしてから`npm run db:migrate`を実行する。
+
+Vercelにデプロイする場合は、Vercelプロジェクトの環境変数に同じ`DATABASE_URL`を設定する（Vercel PostgresやNeonのVercel統合を使えば自動で設定される）。
+
+### 動作確認の手順
+
+DBなしでも壊れていないことの確認（後方互換性）:
+1. `.env.local`に`DATABASE_URL`を設定しない状態で`npm run dev`を起動する。
+2. 検索・引用関係・類似論文・関係マップがこれまで通り動くことを確認する（コンソールにDB関連のエラーが出ないこと）。
+
+DBキャッシュが効くことの確認:
+1. `DATABASE_URL`を設定し、`npm run db:migrate`を実行する。
+2. `npm run dev`で論文を検索し、ある論文の「引用関係を見る」を開く。ネットワークタブで`/api/citations`が呼ばれ、レスポンスが返ることを確認する（1回目はDBキャッシュがないのでSemantic Scholarへ実際にアクセスする）。
+3. Neonのダッシュボード（SQL Editor）または`psql`で以下を実行し、`papers`行の`s2_fetched_at`と`citations`行が入っていることを確認する:
+   ```sql
+   select arxiv_id, s2_fetched_at, recommendations_fetched_at from papers order by metadata_fetched_at desc limit 5;
+   select * from citations order by fetched_at desc limit 10;
+   ```
+4. ページをリロードして同じ論文の「引用関係を見る」を再度開く。今度はサーバーのログ（`console.error`は出ない）・レスポンス速度から、Semantic Scholarへの実アクセスなしにDBから返っていることを確認する（Semantic Scholar側のアクセスログや、意図的に`SEMANTIC_SCHOLAR_API_KEY`を外した状態で429が出ないことでも間接的に確認できる）。
+5. 「類似論文を見る」でも同様に確認する。
+6. （任意）`citations`テーブルの`fetched_at`を手動で8日以上前に更新し、再度開くとSemantic Scholarへ再アクセスしてTTL切れが機能することを確認する。
 
 ## 開発の進め方
 
@@ -195,6 +278,23 @@ app/
 - **関係マップのモバイル対応**: ノードの詳細がホバー依存で、密集グループはラベルも省略しているため、タッチ操作では情報を確認する手段がなかった。デスクトップでは変わらず「ホバーで詳細表示→クリックで検索」のまま、タッチデバイスでは「1回目のタップで詳細を固定表示→同じノードをもう一度タップで検索」という2段階の操作に対応させた。背景をタップすると固定表示を解除する。
 - **検索のページネーションを追加**: これまで検索結果は常に先頭20件のみで打ち切られていた。arXiv APIの`start`パラメータとAtomフィードの`opensearch:totalResults`を利用し、「もっと読み込む」ボタンで次の20件を追加取得できるようにした（`app/api/search/route.ts`、`app/page.tsx`）。
 
+### 2026-07-29: Postgres（Neon）DBキャッシュ層を追加（Phase 1）
+
+- 動機: arXiv/Semantic Scholar向けのメモリキャッシュ（`arxiv-client.ts`・`semantic-scholar-cache.ts`）はサーバーレスインスタンスに紐づき、Vercelのコールドスタートで実質リセットされてしまう。ハイブリッド検索（Phase 2、pgvector/RRF）を見据えて、まずインスタンスをまたいで永続化できるキャッシュ層としてPostgresを導入した。
+- **DB/ORMの選定**: Vercelのサーバーレス関数は素のTCPコネクションプールを保持できないため、コネクションプーラーではなくHTTP fetchベースのドライバが使える[Neon](https://neon.tech)を選定（`@neondatabase/serverless`の`neon-http`ドライバ）。ORMはPrisma・素のSQLと比較し、Phase 2で必須になるpgvector/halfvec列や生SQLでのRRFクエリと相性がよく、かつ差分マイグレーションSQLをそのまま出力できる[Drizzle](https://orm.drizzle.team)を採用した。
+- **スキーマ**: `papers`/`authors`/`paper_authors`/`citations`/`recommendations`の5テーブルを`app/lib/db/schema.ts`に定義し、`npm run db:generate`で`drizzle/0000_flawless_phalanx.sql`を生成した。`citations`は「引用している(reference)/されている(citation)」を1テーブルの`direction`列で表現し、相手側の識別にはarXiv IDではなくSemantic Scholarの`paperId`（`fields`未指定でも常に返る値）を使うことで、arXiv IDを持たない引用相手も一意に扱えるようにした。
+- **TTLベースの再取得**: 引用関係・類似論文はいずれもTTL 7日（`app/lib/db/queries.ts`の`CITATIONS_TTL_MS`/`RECOMMENDATIONS_TTL_MS`）とし、TTL内なら`GET /api/citations`・`GET /api/recommendations`はSemantic Scholarに一切アクセスせずDBから返す。arXiv側のメタデータは検索のたびに`upsertSearchResults`で上書きするため、明示的なTTLを設けていない。
+- **429の指数バックオフ**: これまで「429が来たら1.5秒待って1回だけ再試行」だった`semantic-scholar-cache.ts`のリトライを、`Retry-After`ヘッダー優先・指数バックオフ＋ジッターで最大2回まで自動リトライするように強化した。
+- **後方互換性を優先した設計**: `DATABASE_URL`が未設定、またはDB接続自体がエラーになった場合は、各Route Handlerが`catch`でDBキャッシュを無効化し、Phase 1以前と全く同じ挙動（外部APIを直接叩く）にフォールバックする。個人開発でDBをまだ用意していない場合でもアプリは変わらず動く。
+- 見送った案: Supabase（Neonと同等の選択肢だが、pooler接続がTCPベースであるため、HTTPドライバの制約により明確に有利なNeonを優先）、Prisma（pgvector/halfvec列がネイティブサポートされず、Phase 2の主要機能で生SQL頼りになるため）。
+- 未着手（Phase 2で対応予定）: pgvector/halfvec列の追加、SPECTER2埋め込み（S2 APIの`fields=embedding.specter_v2`）の取得・保存、全文検索×ベクトル近傍検索のReciprocal Rank Fusion、「この論文に似た論文」UI。
+
+### 2026-07-30: arXivの429対策（デプロイ環境での失敗調査）
+
+- 課題: デプロイ済みサイトで検索時に「arXiv APIへのリクエストに失敗しました」が頻発するという報告を受けて調査した。arXivに直接アクセスして再現したところ429（Rate exceeded）が原因だった。Vercelのサーバーレス関数は他プロジェクトと共有のアウトバウンドIPを使うため、自分のリクエスト頻度が守られていても、同じIPからの合算アクセスでarXiv側の制限に達しうる。加えて`arxiv-client.ts`のスロットル・キャッシュはサーバーレスインスタンス単位でしか効かず、複数インスタンスが並行して立つと「3秒間隔」が合算では守られない可能性があることも分かった。
+- 対応: `app/api/arxiv-client.ts`に、Semantic Scholar側と同じ考え方の429リトライを追加した。`Retry-After`ヘッダー優先・指数バックオフ＋ジッターで1回だけ再試行し、失敗時は実際のステータスコードをサーバーログに残すようにした（従来は成功/失敗の二値しか分からず、429か他の障害か区別できなかった）。
+- 見送った/未解決: 共有アウトバウンドIPの問題自体はVercel Hobbyプランのままでは根本解決できない（固定IP/専用エグレスはPro以上の追加機能が必要）。インスタンスをまたぐスロットル漏れも、arXiv検索結果を今回のPostgresキャッシュ層でクエリ単位に永続化すれば緩和できるが、今回はスコープ外として見送った。
+
 ## Getting Started
 
 開発サーバーの起動:
@@ -214,6 +314,10 @@ npm run dev
 3. 開発サーバーを再起動
 
 キーがなくても動作はするが、citations/recommendationsで429エラーが出やすい。
+
+### Postgres（Neon）DBキャッシュ層のセットアップ（任意）
+
+セットアップ手順・動作確認方法は「[データベースキャッシュ層（Phase 1）](#データベースキャッシュ層phase-1)」を参照。`DATABASE_URL`を設定しなくてもアプリは動く（DBキャッシュが無効化されるだけ）。
 
 ## Learn More
 

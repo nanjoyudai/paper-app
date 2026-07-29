@@ -5,13 +5,8 @@ import type { Paper } from "../api/search/route";
 import type { RelatedPaper } from "../api/citations/route";
 import { ALLOWED_LIMITS, DEFAULT_LIMIT, type RelatedPapersLimit } from "../api/related-papers-limit";
 import { DEFAULT_SORT_BY, SORT_BY_LABELS, type SortBy } from "../api/related-papers-sort";
+import { extractArxivId } from "../lib/arxiv-id";
 import { RelationMap } from "./RelationMap";
-
-function extractArxivId(paperId: string): string | null {
-  const match = paperId.match(/abs\/([^/]+)$/);
-  if (!match) return null;
-  return match[1].replace(/v\d+$/, "");
-}
 
 function LimitSelect({
   value,

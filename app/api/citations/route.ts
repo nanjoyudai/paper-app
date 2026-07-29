@@ -3,6 +3,7 @@ import { cachedFetch } from "../semantic-scholar-cache";
 import { parseLimit } from "../related-papers-limit";
 import { citationsPerYearScore, parseSortBy, type SortBy } from "../related-papers-sort";
 import { requireSameOrigin } from "../require-same-origin";
+import { getCachedCitations, upsertCitations } from "../../lib/db/queries";
 
 const SEMANTIC_SCHOLAR_API_URL = "https://api.semanticscholar.org/graph/v1/paper/arXiv:";
 
@@ -28,6 +29,8 @@ export type RelatedPaper = {
 };
 
 type SemanticScholarPaper = {
+  // paperIdはfieldsで指定しなくてもS2 APIが常に返す値。DBキャッシュのedge一意キーに使う。
+  paperId?: string;
   title: string;
   publicationDate: string | null;
   externalIds?: { ArXiv?: string };
@@ -102,6 +105,18 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "arxivIdを指定してください" }, { status: 400 });
   }
 
+  // DBキャッシュがTTL内で新鮮なら、Semantic Scholarへは一切アクセスしない。
+  const cached = await getCachedCitations(arxivId).catch((err) => {
+    console.error("Failed to read citations DB cache", err);
+    return null;
+  });
+
+  if (cached) {
+    const references = selectTopN(cached.references, limit, sortBy);
+    const citations = selectTopN(cached.citations, limit, sortBy);
+    return NextResponse.json({ references, citations });
+  }
+
   const { status, data } = await cachedFetch<SemanticScholarResponse>(
     `${SEMANTIC_SCHOLAR_API_URL}${arxivId}?fields=${FIELDS}`,
   );
@@ -120,6 +135,16 @@ export async function GET(request: NextRequest) {
   if (status !== 200) {
     return NextResponse.json({ error: "引用情報の取得に失敗しました" }, { status: 502 });
   }
+
+  await upsertCitations(
+    arxivId,
+    data.title,
+    data.publicationDate,
+    data.references ?? [],
+    data.citations ?? [],
+  ).catch((err) => {
+    console.error("Failed to persist citations to DB cache", err);
+  });
 
   const references = selectTopN((data.references ?? []).map(toRelatedPaper), limit, sortBy);
   const citations = selectTopN((data.citations ?? []).map(toRelatedPaper), limit, sortBy);
