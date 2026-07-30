@@ -169,9 +169,51 @@ DBキャッシュが効くことの確認:
 `citations`テーブルは実装上「(問い合わせた論文, 方向)をキーにしたAPIレスポンスのキャッシュ」であり、グラフの正規化された辺集合ではない。`citingArxivId`は`direction`に関わらず常に「問い合わせた論文」を指すため、`direction='citation'`の行では実際の引用関係（誰が誰を引用しているか）は列名と逆になる。この制約により、多段の引用グラフ探索（例: 再帰CTEでのN-hop探索）は今の形のままでは成立しない。本気でグラフとして扱うなら、少なくとも以下2点の設計変更が必要になる:
 
 1. **重複する辺の非正規化**: 論文Aを問い合わせてYがAを引用していれば`(A, 'citation', Y)`、後でYを問い合わせて参照にAが含まれれば`(Y, 'reference', A)`が別レコードとして入る。どちらも辺Y→Aを表す同じ事実だが重複する。正規化するには`direction`で向きを揃えてから重複排除する必要がある。
-2. **辺の両端が異なるID体系**: `citingArxivId`は常にarXiv ID（`papers.arxivId`への外部キー）だが、`citedPaperId`は常にSemantic ScholarのpaperIdで、単純に変換できない（arXivに載っていない論文はarXiv IDを持たないため）。正規化された辺テーブルとして扱うには、内部サロゲートキー（例: `nodes`テーブルを新設し、`arxiv_id`・`s2_paper_id`を両方nullableな外部識別子カラムとして持たせる）を主キーにし、辺テーブルはその内部IDだけで両端を結ぶ設計に変える必要がある。
+2. **辺の両端が異なるID体系**: `citingArxivId`は常にarXiv ID（`papers.arxivId`への外部キー）だが、`citedPaperId`は常にSemantic ScholarのpaperIdで、単純に変換できない（arXivに載っていない論文はarXiv IDを持たないため）。ただし`citations`テーブルには`citedArxivId`（nullable）も既に列として存在する（`papers`側にも`s2PaperId`がある）ため、「両端のID体系が違って繋げない」は言い過ぎ。正確には**`citedArxivId IS NOT NULL`の辺は今日でもarXiv ID空間で正規化できる**。正規化できないのはarXivに載っていない相手（会議録など）の辺だけで、そこだけ内部サロゲートキー（例: `nodes`テーブルを新設し、`arxiv_id`・`s2_paper_id`を両方nullableな外部識別子カラムとして持たせる）が要る。
 
 現状の設計は「1論文の引用関係キャッシュ」という実際の用途には十分だが、上記はPhase 3で履歴グラフなどグラフそのものを扱う機能を作る際に最初に解決すべき制約として書き残しておく。
+
+### Phase 2 設計メモ（着手前の下調べ、未実装）
+
+pgvectorを導入する前に検討した内容を、実装前のメモとして残す。
+
+**埋め込みは`papers`に列を足さず、別テーブルにする**:
+
+```sql
+CREATE TABLE paper_embeddings (
+  arxiv_id   text NOT NULL REFERENCES papers(arxiv_id) ON DELETE CASCADE,
+  model      text NOT NULL,              -- 'specter_v2'
+  embedding  halfvec(768) NOT NULL,      -- 次元は初回レスポンスで要確認
+  fetched_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (arxiv_id, model)
+);
+
+CREATE INDEX ON paper_embeddings USING hnsw (embedding halfvec_cosine_ops)
+  WHERE model = 'specter_v2';
+```
+
+理由:
+- **`model`列が要る**: SPECTER2以外のモデルの埋め込みも将来的に持ちたくなる可能性があり、`papers`の1列では表現できない
+- **ライフサイクルが違う**: 引用数と違って埋め込みは陳腐化しないためTTLが不要。`papers`の`*_fetched_at`群とは性質が別
+- **部分インデックス**: 複数モデルを1つのHNSWインデックスに混ぜると`WHERE model=...`が後段フィルタになり再現率が落ちるため、モデルごとに部分インデックスを張る
+
+**全文検索は`papers`に生成列を足すのが楽**（同期処理が不要）:
+
+```sql
+ALTER TABLE papers ADD COLUMN search_tsv tsvector
+  GENERATED ALWAYS AS (
+    to_tsvector('english', coalesce(title,'') || ' ' || coalesce(summary,''))
+  ) STORED;
+CREATE INDEX ON papers USING gin (search_tsv);
+```
+
+**本当の障害はスキーマではなくコーパスサイズ**: `papers`には「実際に開いたことがある論文」しか入っておらず、数十〜数百件程度。この規模ではRRF（Reciprocal Rank Fusion）の効果は測定できない。対策として、`citations`/`recommendations`が既に持っている`cited_title`/`cited_paper_id`/`cited_arxiv_id`/日付/被引用数を`papers`にスタブ行として昇格させ、S2のbatchエンドポイント（`POST /paper/batch`、1回最大500件、`fields=paperId,abstract,embedding.specter_v2`）でabstractと埋め込みを一括取得すれば、数千件規模のコーパスを少ないリクエスト数で作れる。
+
+ただしここでも上記のID体系の非対称性が効いてくる。`papers`の主キーは`arxiv_id`のため、**`cited_arxiv_id`がNULLの論文（=arXivに載っていない論文）はスタブ化できない**。サロゲートキーへの移行はPhase 3だけでなく、Phase 2のコーパス構築の時点で既に制約として顔を出す。当面は「arXiv論文のみを検索対象にする」という割り切りが妥当。
+
+### 既知の制約: 著者名の名寄せ（`authors.name` UNIQUE）
+
+`authors.name`にUNIQUE制約を張っているが、これは**同姓同名の別人を1人に潰し、同一人物の表記ゆれ（`J. Smith`と`John Smith`）を別人として分ける**、著者名寄せの典型的な落とし穴を抱えている。著者ページのような機能を作ると、誤った論文が混ざる可能性がある。Semantic Scholarは`authorId`を返すため、正攻法は`s2_author_id`列を持ち、同一性の基準を名前ではなくそちらに移すこと。今のところ著者データはDBにupsertするだけで参照する機能がないため実害はないが、著者関連の機能を作る前に直すべき既知の課題として残しておく。
 
 ## 開発の進め方
 
