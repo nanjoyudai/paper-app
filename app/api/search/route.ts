@@ -1,6 +1,6 @@
-import { XMLParser } from "fast-xml-parser";
 import { NextRequest, NextResponse } from "next/server";
 import { fetchArxiv } from "../arxiv-client";
+import { parseArxivFeed, type Paper } from "../arxiv-parse";
 import { requireSameOrigin } from "../require-same-origin";
 import { extractArxivId } from "../../lib/arxiv-id";
 import { upsertSearchResults } from "../../lib/db/queries";
@@ -9,42 +9,7 @@ const ARXIV_API_URL = "https://export.arxiv.org/api/query";
 const PAGE_SIZE = 20;
 const MAX_START = 1000;
 
-export type Paper = {
-  id: string;
-  title: string;
-  summary: string;
-  authors: string[];
-  published: string;
-  link: string;
-};
-
-type ArxivEntry = {
-  id: string;
-  title: string;
-  summary: string;
-  published: string;
-  author?: { name: string } | { name: string }[];
-  link?: { "@_href": string; "@_rel": string }[] | { "@_href": string; "@_rel": string };
-};
-
-function toArray<T>(value: T | T[] | undefined): T[] {
-  if (value === undefined) return [];
-  return Array.isArray(value) ? value : [value];
-}
-
-function parseEntry(entry: ArxivEntry): Paper {
-  const links = toArray(entry.link);
-  const abstractLink = links.find((l) => l["@_rel"] === "alternate")?.["@_href"] ?? entry.id;
-
-  return {
-    id: entry.id,
-    title: entry.title.trim().replace(/\s+/g, " "),
-    summary: entry.summary.trim().replace(/\s+/g, " "),
-    authors: toArray(entry.author).map((a) => a.name),
-    published: entry.published,
-    link: abstractLink,
-  };
-}
+export type { Paper };
 
 const OPERATORS = ["AND", "OR"] as const;
 type Operator = (typeof OPERATORS)[number];
@@ -104,12 +69,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "arXiv APIへのリクエストに失敗しました" }, { status: 502 });
   }
 
-  const parser = new XMLParser();
-  const parsed = parser.parse(xml);
-
-  const entries: ArxivEntry[] = toArray(parsed?.feed?.entry);
-  const papers = entries.map(parseEntry);
-  const totalResults = Number(parsed?.feed?.["opensearch:totalResults"]) || 0;
+  const { papers, totalResults } = parseArxivFeed(xml);
 
   // 検索結果をpapers/authorsテーブルにも保存しておき、引用関係・類似論文のDBキャッシュが
   // 参照する中心論文の行を用意する。DBが未設定/エラーでも検索自体は失敗させない。
