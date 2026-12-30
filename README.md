@@ -54,6 +54,26 @@ arXivに公開されている論文をキーワードで検索し、タイトル
 - **外部依存のない純粋関数だけユニットテスト（Vitest）でカバーしている。** APIルート全体（arXiv/Semantic Scholar/DBに依存）の統合テストはモック整備のコストが高いため今回は見送り、`extractKeywords`・`extractArxivId`・`parseLimit`・`parseSortBy`・`citationsPerYearScore`など入出力が決まっている純粋関数だけを対象にした。`npm test`で実行できる。
 - **キーワード抽出はLLM APIを使わず、abstractの単語頻度による軽量ヒューリスティックにした。** 要約・キーワード抽出はLLM APIで実装する案もあったが、外部APIをもう一つ増やすとarXiv/Semantic Scholarと同様のレート制限・障害リスクが増える（キーワード抽出はabstractが既に手元にあるので、そもそも新しい外部アクセスを必要としない）。`app/lib/keywords.ts`でstopword除去後の出現頻度上位N件を返すだけの単純な実装にし、`PaperCard.tsx`でクリックするとそのキーワードで再検索できるようにした（`page.tsx`の`searchForPaper`を関係マップのノードクリックと共用）。AI要約機能自体は未実装で、その旨をUI上に明記している（動いていないものを動いているように見せない）。
 
+## 読書ノート機能の設計
+
+論文を「検索して眺める」だけでなく「読んで整理し、論文同士のつながりを把握する」ための機能（`/notes`）。
+
+- **保存先はサーバーのDBではなくブラウザのlocalStorage。** 公開デプロイにはログイン機能がないため、Neonにノートを書き込むと誰のノートでも誰でも読み書きできてしまう。ノートは個人のメモという性質上、端末内に閉じた保存にし、別端末へはJSONの書き出し/読み込みで持ち運ぶ方式にした（`app/lib/notes/store.ts`）。認証を入れるならDBへの移行を検討するが、今は「動く個人ツール」を優先した。
+  - `useSyncExternalStore`でlocalStorageを購読し、検索画面（「ノートに追加」ボタン）とノート画面、別タブの間で状態が自動的に揃うようにしている。サーバー描画時は`null`（未読み込み）を返し、「0件」と「まだ読んでいない」を区別する。
+- **読み込み（インポート）は上書きではなく統合。** 同じ論文のノートが手元とファイルの両方にある場合は`updatedAt`が新しい方を残す（`mergeNotesData`）。古いバックアップを読み込んで最新の編集を消してしまう事故を防ぐため。引用情報の取得は「編集」ではないので`updatedAt`を更新しない。
+- **記入欄は自由記述1つではなく定型6項目**（解きたい問題／手法／データセット・実験設定／結果／疑問点・限界／自由メモ、`app/lib/notes/model.ts`の`NOTE_FIELDS`）。毎回同じ観点で読むと論文同士を比較しやすく、関連研究の章を書くときの素材にもなる。
+- **ノート同士の引用関係は、追加時に1回だけ取得して手元で計算する。** ノート追加時に`/api/paper-links`でその論文の引用先・引用元のarXiv IDを全件取得してノートに保存しておき、グラフの辺はクライアント側で計算する（`app/lib/notes/graph.ts`の`buildNoteEdges`）。ノートを増やすたびに全ノート分のAPIを叩き直さずに済む。
+  - **向きは両側から判定**: 「AのreferencesにB」でも「BのcitationsにA」でもA→Bの辺とする。S2の429などで片方の論文の取得に失敗していても、もう片方の情報から辺を拾える。取得に失敗したノートは`referenceArxivIds: null`（未取得）として残し、ノート画面から再取得できる。
+  - **既存のキャッシュを共有**: 引用関係の取得は`/api/citations`と同じ処理（`app/api/s2-citations.ts`の`fetchCitations`、DBキャッシュ→メモリキャッシュ→S2）を通すため、引用関係を開いたことのある論文をノートに追加しても、S2へ二重にリクエストしない。
+  - **arXiv IDを持つ論文同士だけ**: 現状のIDがarXiv IDベースのため（「既知の制約: citationsテーブル」と同じ理由）、会議録などarXivに無い論文を介した関係は表示できない。UI上にもその旨を明記している。
+- **グラフの辺は3種類**: 引用（実線＋矢印）、手動リンク（破線、引用関係はないが自分の中で関連づけたいもの）、共通タグ（点線、表示の切り替え可）。引用データだけでは表せない「自分の頭の中のつながり」も残せるようにした。
+- **グラフはライブラリを追加せずSVG＋自前の力学モデル**（Fruchterman–Reingold）で描く。関係マップと同じ方針で、ノートは多くても数百件の想定なのでO(n²)で十分。
+  - **乱数を使わない決定的な配置**（初期位置は円周上に固定）: 開くたびに位置が変わると「どこに何があったか」を覚えられないため。メモ本文の編集では配置を再計算しない。
+  - **シミュレーション中は枠でクリップせず、最後に縦横同じ倍率で枠に収める**: 最初は毎ステップ枠内に押し込んでいたが、ノードが枠の端に溜まって重なることが実際の画面で分かったため変更した。
+- **配色**: 読書状況（読みたい／読書中／読了）は、関係マップで`dataviz` skillのvalidatorを通した3色をそのまま使う（ライト/ダーク両方でCVD分離・明度帯はPASS）。ライトモードでは緑・黄の背景とのコントラストが3:1未満（WARN）のため、ノードには必ず文字ラベル（背景色の縁取り付き）と凡例を添え、色だけに頼らない。一覧ビューがグラフの表形式の代替を兼ねる。
+- **URL貼り付けは表記ゆれを吸収**: `parseArxivInput`（`app/lib/arxiv-id.ts`）で`abs`/`pdf`/`html`のURL、バージョン番号付き、`arXiv:`プレフィックス、旧形式ID（`hep-th/9901001`）を受け付ける。
+- 選択中のノートはURLの`?id=`に反映し、リロードや検索画面の「ノートを開く」リンクで同じノートを開ける。
+
 ## 実装済み機能
 
 - `GET /api/search`: arXiv APIへ問い合わせ、1ページ20件を返すRoute Handler（`app/api/search/route.ts`）
@@ -75,6 +95,9 @@ arXivに公開されている論文をキーワードで検索し、タイトル
   - 引用関係ではなく、Semantic Scholar側のモデルが算出した「似ている論文」を`sortBy`の基準で並べて返す
 - トップページ（`app/page.tsx`）: キーワードを複数追加できる検索フォーム（AND/OR切り替え、並び順選択付き）と、タイトル・著者・公開日・abstract・引用関係／類似論文／関係マップの開閉ボタンを表示する結果一覧（`app/components/PaperCard.tsx`）、および「もっと読み込む」によるページネーション
 - 関係マップ（`app/components/RelationMap.tsx`）: 選んだ論文を中心に、引用している論文・引用されている論文・類似論文をSVGの時系列レイアウト（縦軸＝発表時期、横3レーン）で可視化。近い時期の論文はグループ化して横に並べ、先行研究／後続研究は選んだ論文の発表時期を表す基準線を越えない配置になっている。ノードの大きさは被引用数、色はカテゴリを表す。デスクトップではホバー、タッチデバイスでは1回目のタップで詳細ツールチップを表示し、もう一度クリック/タップするとこのサイト内でその論文を検索、論文名をクリックするとarXivのページへ移動する。
+- `GET /api/paper`: arXiv IDまたはURL（`arxivId`）を1つ受け取り、arXiv APIの`id_list`でその論文のメタデータを返すRoute Handler（`app/api/paper/route.ts`）。存在しないIDは404
+- `GET /api/paper-links`: ある論文の引用先/引用元のうち、arXiv IDを持つものを全件返すRoute Handler（`app/api/paper-links/route.ts`）。読書ノート同士の引用関係の計算に使う。S2に未登録の論文（404）は「引用関係なし」として空配列を返す
+- 読書ノート（`app/notes/page.tsx`）: arXivのURL/ID貼り付け、または検索結果の「ノートに追加」でノートを作成。定型6項目の記入欄・読書状況・タグ・手動リンク、テキスト/状況/タグでの絞り込み、一覧と関係グラフ（`app/components/notes/NotesGraph.tsx`）の切り替え、JSONの書き出し/読み込みに対応。データはブラウザのlocalStorageに保存
 - Postgres（Neon）DBキャッシュ層（`app/lib/db/`）: arXiv検索結果とSemantic Scholarの引用関係/類似論文をDBにupsertし、TTL内なら外部APIを一切叩かずDBから返す。`DATABASE_URL`未設定時は自動的に無効化され、これまで通り外部APIを直接叩く（後方互換）。詳細は下記「データベースキャッシュ層（Phase 1）」を参照。
 
 ## ディレクトリ構成
@@ -92,7 +115,18 @@ app/
   api/related-papers-limit.ts       引用関係・類似論文の表示件数（5/10/20/50）の共有定義
   api/related-papers-sort.ts        引用関係・類似論文の並び替え条件（被引用数/新しい順/古い順/類似度）の共有定義
   api/require-same-origin.ts        APIルート向けの簡易同一オリジンチェック
-  lib/arxiv-id.ts                   Paper.id（arXiv abs URL）からarXiv IDを取り出す共有関数
+  notes/page.tsx                    読書ノート画面（一覧/グラフ＋編集、Client Component）
+  notes/layout.tsx                  読書ノート画面のmetadata
+  components/notes/NoteEditor.tsx   ノート1件の編集フォーム（定型欄・状況・タグ・関連ノート・手動リンク）
+  components/notes/NotesGraph.tsx   ノート同士の関係グラフ（SVG）
+  api/paper/route.ts                arXiv ID/URLから1件のメタデータを返すRoute Handler
+  api/paper-links/route.ts          引用先/引用元のarXiv IDを全件返すRoute Handler
+  api/s2-citations.ts               S2の引用関係取得（DBキャッシュ→S2→DB書き戻し）。/api/citationsと/api/paper-linksで共有
+  api/arxiv-parse.ts                arXiv Atomフィードのパース。/api/searchと/api/paperで共有
+  lib/arxiv-id.ts                   Paper.id（arXiv abs URL）からarXiv IDを取り出す共有関数、貼り付けられたID/URLの解釈
+  lib/notes/model.ts                ノートのデータモデルと純粋関数（検証・統合・手動リンク・検索）
+  lib/notes/graph.ts                ノート間の辺の計算と、決定的な力学レイアウト
+  lib/notes/store.ts                localStorageへの保存とReactからの購読（useSyncExternalStore）
   lib/db/schema.ts                  Drizzleスキーマ定義（papers/authors/paper_authors/citations/recommendations）
   lib/db/client.ts                  Neon(HTTPドライバ)への遅延接続。DATABASE_URL未設定時はnullを返す
   lib/db/queries.ts                 DBキャッシュの読み書き（TTL判定、upsert、citations/recommendations変換）
@@ -347,6 +381,16 @@ CREATE INDEX ON papers USING gin (search_tsv);
 - 課題: デプロイ済みサイトで検索時に「arXiv APIへのリクエストに失敗しました」が頻発するという報告を受けて調査した。arXivに直接アクセスして再現したところ429（Rate exceeded）が原因だった。Vercelのサーバーレス関数は他プロジェクトと共有のアウトバウンドIPを使うため、自分のリクエスト頻度が守られていても、同じIPからの合算アクセスでarXiv側の制限に達しうる。加えて`arxiv-client.ts`のスロットル・キャッシュはサーバーレスインスタンス単位でしか効かず、複数インスタンスが並行して立つと「3秒間隔」が合算では守られない可能性があることも分かった。
 - 対応: `app/api/arxiv-client.ts`に、Semantic Scholar側と同じ考え方の429リトライを追加した。`Retry-After`ヘッダー優先・指数バックオフ＋ジッターで1回だけ再試行し、失敗時は実際のステータスコードをサーバーログに残すようにした（従来は成功/失敗の二値しか分からず、429か他の障害か区別できなかった）。
 - 見送った/未解決: 共有アウトバウンドIPの問題自体はVercel Hobbyプランのままでは根本解決できない（固定IP/専用エグレスはPro以上の追加機能が必要）。インスタンスをまたぐスロットル漏れも、arXiv検索結果を今回のPostgresキャッシュ層でクエリ単位に永続化すれば緩和できるが、今回はスコープ外として見送った。
+
+### 2026-12-30: 読書ノート機能（`/notes`）を追加
+- 動機: 検索・引用関係・関係マップで「論文を見つける」ところまではできるようになったが、読んだ内容を残して論文同士のつながりを整理する場所がなかった。研究で実際に使う流れ（見つける→読む→整理する→関連研究として書く）の「整理する」部分を埋める。
+- **前準備のリファクタリング**（挙動は変えない）: `/api/citations`内にあったS2の引用関係取得を`app/api/s2-citations.ts`へ、`/api/search`内にあったAtomフィードのパースを`app/api/arxiv-parse.ts`へ切り出し、新しいRoute Handlerから同じキャッシュ経路を使えるようにした。
+- **APIの追加**: `/api/paper`（ID/URL指定のメタデータ取得）、`/api/paper-links`（引用先/引用元のarXiv IDを全件）。
+- **ノート画面**: 定型6項目のノート、状況・タグ・手動リンク、一覧/関係グラフ、JSONの書き出し/読み込み。検索結果カードに「ノートに追加」/「ノートを開く」ボタン、トップページに読書ノートへのリンクを追加。
+- **保存先の判断**: Neonに保存する案もあったが、認証なしの公開デプロイでは他人のノートを書き換えられてしまうため、localStorage＋JSONの書き出し/読み込みにした（詳細は「読書ノート機能の設計」）。
+- **実際の画面で見つけて直した点**: 最初の実装では力学レイアウトの各ステップでノードを枠内に押し込んでいたため、ノードが枠の端に溜まり、辺がラベルの上を横切っていた。シミュレーション後にまとめて枠に収める方式に変え、ラベルに背景色の縁取りを付けた。
+- テスト: `parseArxivInput`、ノートの検証・統合・手動リンク・検索、辺の計算（両側からの判定・重複排除）、レイアウト（枠内に収まる・決定的・つながったノードが近い）をVitestで追加。
+- 見送った案: グラフ描画ライブラリ（react-force-graph等。関係マップと同じ理由でSVG自前実装）、LLMによる要約の自動記入（外部APIの追加と、「読んで自分で書く」ことの価値を損なうため。今後の検討事項）。
 
 ## Getting Started
 
