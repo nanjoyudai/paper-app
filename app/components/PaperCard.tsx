@@ -298,10 +298,13 @@ export function PaperCard({
               type="button"
               onClick={() =>
                 addNote({
+                  id: arxivId,
                   arxivId,
+                  doi: null,
                   title: paper.title,
                   authors: paper.authors,
                   published: paper.published,
+                  venue: null,
                   summary: paper.summary,
                   link: paper.link,
                 })

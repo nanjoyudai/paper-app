@@ -41,7 +41,7 @@ export function NotesGraph({
 }: {
   notes: PaperNote[];
   selectedId: string | null;
-  onSelect: (arxivId: string) => void;
+  onSelect: (noteId: string) => void;
 }) {
   const [includeTags, setIncludeTags] = useState(true);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -49,14 +49,14 @@ export function NotesGraph({
   // 配置はノートの集合と辺だけで決まり、メモ本文の編集では変わらないようにする
   // （入力のたびにノードが動くと落ち着かないため、依存キーを絞っている）。
   const structureKey = notes
-    .map((n) => `${n.arxivId}:${n.tags.join(",")}:${n.manualLinks.join(",")}:${n.referenceArxivIds?.length ?? "-"}:${n.citationArxivIds?.length ?? "-"}`)
+    .map((n) => `${n.id}:${n.tags.join(",")}:${n.manualLinks.join(",")}:${n.referenceIds?.length ?? "-"}:${n.citationIds?.length ?? "-"}`)
     .join("|");
 
   const { edges, positions } = useMemo(() => {
     const edges = buildNoteEdges(notes, { includeTags });
     const positions = new Map(
       layoutGraph(
-        notes.map((n) => n.arxivId),
+        notes.map((n) => n.id),
         edges,
         { width: WIDTH, height: HEIGHT },
       ).map((p) => [p.id, p]),
@@ -65,7 +65,7 @@ export function NotesGraph({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [structureKey, includeTags]);
 
-  const notesById = new Map(notes.map((n) => [n.arxivId, n]));
+  const notesById = new Map(notes.map((n) => [n.id, n]));
   const focusId = hoveredId ?? selectedId;
   const neighborIds = new Set(
     focusId
@@ -74,7 +74,7 @@ export function NotesGraph({
   );
 
   const citationCount = edges.filter((e) => e.kind === "citation").length;
-  const missingLinks = notes.filter((n) => n.referenceArxivIds === null).length;
+  const missingLinks = notes.filter((n) => n.referenceIds === null).length;
   const hovered = hoveredId ? notesById.get(hoveredId) : null;
   const hoveredPos = hoveredId ? positions.get(hoveredId) : null;
 
@@ -148,24 +148,24 @@ export function NotesGraph({
           })}
 
           {notes.map((n) => {
-            const p = positions.get(n.arxivId);
+            const p = positions.get(n.id);
             if (!p) return null;
-            const isSelected = n.arxivId === selectedId;
-            const isFocus = n.arxivId === focusId;
-            const dimmed = focusId !== null && !isFocus && !neighborIds.has(n.arxivId);
-            const showLabel = notes.length <= ALWAYS_LABEL_MAX || isFocus || neighborIds.has(n.arxivId);
+            const isSelected = n.id === selectedId;
+            const isFocus = n.id === focusId;
+            const dimmed = focusId !== null && !isFocus && !neighborIds.has(n.id);
+            const showLabel = notes.length <= ALWAYS_LABEL_MAX || isFocus || neighborIds.has(n.id);
             // ラベルが右端からはみ出さないよう、右寄りのノードはラベルを左側に出す。
             const labelOnLeft = p.x > WIDTH * 0.7;
             return (
               <g
-                key={n.arxivId}
+                key={n.id}
                 className="cursor-pointer"
                 opacity={dimmed ? 0.3 : 1}
-                onMouseEnter={() => setHoveredId(n.arxivId)}
+                onMouseEnter={() => setHoveredId(n.id)}
                 onMouseLeave={() => setHoveredId(null)}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelect(n.arxivId);
+                  onSelect(n.id);
                 }}
               >
                 {/* 当たり判定はマークより大きく取る */}
@@ -223,7 +223,7 @@ export function NotesGraph({
 
       <p className="text-xs text-zinc-500 dark:text-zinc-400">
         ノート{notes.length}件・引用関係{citationCount}本。
-        引用関係はSemantic Scholarのデータのうち、arXiv IDを持つ論文同士のものだけを表示しています。
+        引用関係はSemantic Scholarのデータのうち、arXiv IDかDOIで照合できた論文同士のものを表示しています（手入力の論文は対象外）。
         {missingLinks > 0 && ` 引用情報を未取得のノートが${missingLinks}件あります（ノート画面から再取得できます）。`}
       </p>
     </div>

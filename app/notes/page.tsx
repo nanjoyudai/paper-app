@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Paper } from "../api/search/route";
+import type { PaperMetadata } from "../api/paper/route";
+import { ManualAddForm } from "../components/notes/ManualAddForm";
 import { NoteEditor } from "../components/notes/NoteEditor";
 import { NotesGraph, STATUS_COLORS } from "../components/notes/NotesGraph";
 import {
@@ -14,7 +15,9 @@ import {
   serializeNotesData,
   type NoteStatus,
 } from "../lib/notes/model";
+import { buildIdentifierIndex } from "../lib/notes/graph";
 import { addNote, updateNotesData, useNotes } from "../lib/notes/store";
+import { noteKeyForDoi, paperIdentifiers } from "../lib/paper-id";
 
 type View = "list" | "graph";
 
@@ -92,22 +95,28 @@ export default function NotesPage() {
     setIsAdding(true);
     setMessage(null);
     try {
-      const res = await fetch(`/api/paper?arxivId=${encodeURIComponent(input)}`);
+      const res = await fetch(`/api/paper?q=${encodeURIComponent(input)}`);
       const json = await res.json();
       if (!res.ok) throw new Error(json.error ?? "論文の取得に失敗しました");
 
-      const { arxivId, paper } = json as { arxivId: string; paper: Paper };
-      const { created } = addNote({
-        arxivId,
-        title: paper.title,
-        authors: paper.authors,
-        published: paper.published,
-        summary: paper.summary,
-        link: paper.link,
-      });
+      const { paper } = json as { paper: PaperMetadata };
+      // arXiv版とDOIの両方を持つ論文を、別の識別子で二重に登録しないよう、識別子で既存ノートを探す。
+      const index = buildIdentifierIndex(Object.values(allNotes));
+      const existingId = paperIdentifiers(paper)
+        .map((identifier) => index.get(identifier))
+        .find(Boolean);
+      if (existingId) {
+        setAddInput("");
+        setMessage({ kind: "info", text: "この論文のノートは既にあります。" });
+        select(existingId);
+        return;
+      }
+
+      const id = paper.arxivId ?? noteKeyForDoi(paper.doi!);
+      addNote({ id, ...paper });
       setAddInput("");
-      setMessage({ kind: "info", text: created ? `「${paper.title}」を追加しました。` : "この論文のノートは既にあります。" });
-      select(arxivId);
+      setMessage({ kind: "info", text: `「${paper.title}」を追加しました。` });
+      select(id);
     } catch (err) {
       setMessage({ kind: "error", text: err instanceof Error ? err.message : "論文の取得に失敗しました" });
     } finally {
@@ -162,6 +171,7 @@ export default function NotesPage() {
             <h1 className="text-3xl font-semibold tracking-tight text-black dark:text-zinc-50">読書ノート</h1>
             <p className="text-sm text-zinc-600 dark:text-zinc-400">
               論文ごとに「問題・手法・データ・結果・疑問点」を記録し、ノート同士の引用関係をグラフで確認できます。
+              arXivの論文だけでなく、DOIのある学術誌・学会論文や、手入力の論文も追加できます。
               ノートはこのブラウザ内にだけ保存されます。
             </p>
           </div>
@@ -181,7 +191,7 @@ export default function NotesPage() {
             type="text"
             value={addInput}
             onChange={(e) => setAddInput(e.target.value)}
-            placeholder="arXivのURLかIDを貼り付けて追加（例: https://arxiv.org/abs/1706.03762）"
+            placeholder="arXivのURL・ID、またはDOIを貼り付けて追加（例: 1706.03762 / 10.1016/j.cortex.2017.02.004）"
             className={`flex-1 ${inputClass}`}
           />
           <button
@@ -192,6 +202,13 @@ export default function NotesPage() {
             {isAdding ? "取得中..." : "追加"}
           </button>
         </form>
+
+        <ManualAddForm
+          onAdded={(id, title) => {
+            setMessage({ kind: "info", text: `「${title}」を手入力で追加しました。` });
+            select(id);
+          }}
+        />
 
         {message && (
           <p className={`text-sm ${message.kind === "error" ? "text-red-600 dark:text-red-400" : "text-zinc-600 dark:text-zinc-400"}`}>
@@ -205,7 +222,7 @@ export default function NotesPage() {
           <div className="rounded-lg border border-dashed border-zinc-300 p-8 text-center text-sm text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
             <p>まだノートがありません。</p>
             <p className="mt-1">
-              上の欄にarXivのURLを貼り付けるか、<Link href="/" className="underline">論文検索</Link>の結果から「ノートに追加」してください。
+              上の欄にarXivのURLやDOIを貼り付けるか、<Link href="/" className="underline">論文検索</Link>の結果から「ノートに追加」してください。
             </p>
           </div>
         ) : (
@@ -273,12 +290,12 @@ export default function NotesPage() {
                   {filtered.map((n) => {
                     const filledCount = Object.values(n.fields).filter((v) => v.trim().length > 0).length;
                     return (
-                      <li key={n.arxivId}>
+                      <li key={n.id}>
                         <button
                           type="button"
-                          onClick={() => select(n.arxivId)}
+                          onClick={() => select(n.id)}
                           className={`flex w-full flex-col gap-1 rounded-lg border p-3 text-left ${
-                            n.arxivId === selectedId
+                            n.id === selectedId
                               ? "border-zinc-900 bg-white dark:border-zinc-100 dark:bg-zinc-900"
                               : "border-zinc-200 bg-white hover:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-600"
                           }`}
@@ -305,7 +322,7 @@ export default function NotesPage() {
             <section className="lg:sticky lg:top-6 lg:self-start">
               {selected ? (
                 <NoteEditor
-                  key={selected.arxivId}
+                  key={selected.id}
                   note={selected}
                   allNotes={allNotes}
                   allTags={allTags}

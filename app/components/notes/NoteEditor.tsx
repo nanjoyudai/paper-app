@@ -10,9 +10,11 @@ import {
   parseTagInput,
   removeNote,
   toggleManualLink,
+  canFetchLinks,
   type NoteStatus,
   type PaperNote,
 } from "../../lib/notes/model";
+import { buildNoteEdges } from "../../lib/notes/graph";
 import { fetchNoteLinks, updateNote, updateNotesData } from "../../lib/notes/store";
 import { STATUS_COLORS } from "./NotesGraph";
 
@@ -24,8 +26,8 @@ function NoteLinkList({
 }: {
   title: string;
   notes: PaperNote[];
-  onSelect: (arxivId: string) => void;
-  onRemove?: (arxivId: string) => void;
+  onSelect: (noteId: string) => void;
+  onRemove?: (noteId: string) => void;
 }) {
   if (notes.length === 0) return null;
   return (
@@ -33,14 +35,14 @@ function NoteLinkList({
       <h4 className="text-xs font-medium text-zinc-500 dark:text-zinc-400">{title}</h4>
       <ul className="mt-1 flex flex-col gap-1">
         {notes.map((n) => (
-          <li key={n.arxivId} className="flex items-start gap-2 text-sm">
+          <li key={n.id} className="flex items-start gap-2 text-sm">
             <span
               className="mt-1.5 inline-block h-2 w-2 shrink-0 rounded-full"
               style={{ backgroundColor: STATUS_COLORS[n.status] }}
             />
             <button
               type="button"
-              onClick={() => onSelect(n.arxivId)}
+              onClick={() => onSelect(n.id)}
               className="text-left text-zinc-700 hover:underline dark:text-zinc-300"
             >
               {n.title}
@@ -48,7 +50,7 @@ function NoteLinkList({
             {onRemove && (
               <button
                 type="button"
-                onClick={() => onRemove(n.arxivId)}
+                onClick={() => onRemove(n.id)}
                 className="ml-auto shrink-0 text-xs text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
                 aria-label="リンクを外す"
               >
@@ -58,6 +60,61 @@ function NoteLinkList({
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+const metaInputClass =
+  "rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm text-black outline-none focus:border-zinc-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-50";
+
+// 書誌情報の手直し（Crossrefの表記ゆれ・手入力の論文の補完用）。キー（id）とarXiv ID/DOIは変えない。
+function MetadataForm({ note }: { note: PaperNote }) {
+  const year = note.published?.slice(0, 4) ?? "";
+  return (
+    <div className="mt-1 grid grid-cols-1 gap-2 rounded-md bg-zinc-50 p-3 text-xs text-zinc-600 sm:grid-cols-[6rem_1fr] sm:items-center dark:bg-zinc-950 dark:text-zinc-400">
+      <span>タイトル</span>
+      <input
+        className={metaInputClass}
+        value={note.title}
+        onChange={(e) => e.target.value.trim() && updateNote(note.id, { title: e.target.value })}
+      />
+      <span>著者（カンマ区切り）</span>
+      <input
+        className={metaInputClass}
+        defaultValue={note.authors.join(", ")}
+        onBlur={(e) =>
+          updateNote(note.id, {
+            authors: e.target.value
+              .split(/[,、]/)
+              .map((a) => a.trim())
+              .filter(Boolean),
+          })
+        }
+      />
+      <span>発表年</span>
+      <input
+        className={metaInputClass}
+        inputMode="numeric"
+        defaultValue={year}
+        onBlur={(e) => {
+          const y = e.target.value.trim();
+          if (y === year) return;
+          updateNote(note.id, { published: /^\d{4}$/.test(y) ? `${y}-01-01T00:00:00Z` : null });
+        }}
+      />
+      <span>掲載誌・学会</span>
+      <input
+        className={metaInputClass}
+        value={note.venue ?? ""}
+        onChange={(e) => updateNote(note.id, { venue: e.target.value || null })}
+      />
+      <span>リンク</span>
+      <input
+        className={metaInputClass}
+        type="url"
+        value={note.link}
+        onChange={(e) => updateNote(note.id, { link: e.target.value })}
+      />
     </div>
   );
 }
@@ -72,7 +129,7 @@ export function NoteEditor({
   note: PaperNote;
   allNotes: Record<string, PaperNote>;
   allTags: string[];
-  onSelect: (arxivId: string) => void;
+  onSelect: (noteId: string) => void;
   onDeleted: () => void;
 }) {
   const [tagInput, setTagInput] = useState("");
@@ -80,20 +137,20 @@ export function NoteEditor({
   const [isFetchingLinks, setIsFetchingLinks] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
   const [showAbstract, setShowAbstract] = useState(false);
+  const [isEditingMeta, setIsEditingMeta] = useState(false);
 
-  const id = note.arxivId;
-  const others = Object.values(allNotes).filter((n) => n.arxivId !== id);
+  const id = note.id;
+  const others = Object.values(allNotes).filter((n) => n.id !== id);
 
-  // 引用関係は「このノートのreferences」「相手のcitations」どちらからでも分かる（graph.tsと同じ考え方）。
-  const cites = others.filter(
-    (o) => note.referenceArxivIds?.includes(o.arxivId) || o.citationArxivIds?.includes(id),
+  // グラフと同じ辺の計算（arXiv ID・DOIのどちらでも照合）を使い、一覧とグラフの食い違いを防ぐ。
+  const citationEdges = buildNoteEdges(Object.values(allNotes), { includeTags: false }).filter(
+    (e) => e.kind === "citation",
   );
-  const citedBy = others.filter(
-    (o) => note.citationArxivIds?.includes(o.arxivId) || o.referenceArxivIds?.includes(id),
-  );
+  const cites = citationEdges.filter((e) => e.from === id).map((e) => allNotes[e.to]);
+  const citedBy = citationEdges.filter((e) => e.to === id).map((e) => allNotes[e.from]);
   const manual = note.manualLinks.map((l) => allNotes[l]).filter((n): n is PaperNote => Boolean(n));
   const linkCandidates = others
-    .filter((o) => !note.manualLinks.includes(o.arxivId))
+    .filter((o) => !note.manualLinks.includes(o.id))
     .sort((a, b) => a.title.localeCompare(b.title));
 
   function addTags() {
@@ -106,7 +163,7 @@ export function NoteEditor({
   async function refetchLinks() {
     setIsFetchingLinks(true);
     setLinkError(null);
-    const { ok, status } = await fetchNoteLinks(id);
+    const { ok, status } = await fetchNoteLinks(note);
     setIsFetchingLinks(false);
     if (!ok) {
       setLinkError(
@@ -135,10 +192,25 @@ export function NoteEditor({
           {note.title}
         </a>
         <p className="text-sm text-zinc-500 dark:text-zinc-400">
-          {note.authors.join(", ")}
-          {note.published ? ` ・ ${new Date(note.published).toLocaleDateString("ja-JP")}` : ""}
-          {` ・ arXiv:${id}`}
+          {[
+            note.authors.join(", "),
+            note.published ? new Date(note.published).toLocaleDateString("ja-JP") : null,
+            note.venue,
+            note.arxivId ? `arXiv:${note.arxivId}` : null,
+            note.doi ? `DOI:${note.doi}` : null,
+            !note.arxivId && !note.doi ? "手入力" : null,
+          ]
+            .filter(Boolean)
+            .join(" ・ ")}
         </p>
+        <button
+          type="button"
+          onClick={() => setIsEditingMeta((v) => !v)}
+          className="self-start text-xs text-zinc-500 hover:underline dark:text-zinc-400"
+        >
+          {isEditingMeta ? "書誌情報の編集を閉じる ▲" : "書誌情報を編集 ▼"}
+        </button>
+        {isEditingMeta && <MetadataForm note={note} />}
         {note.summary && (
           <div>
             <button
@@ -245,7 +317,7 @@ export function NoteEditor({
       <section className="flex flex-col gap-3 border-t border-zinc-200 pt-4 dark:border-zinc-800">
         <h3 className="text-sm font-medium text-zinc-700 dark:text-zinc-300">関連するノート</h3>
 
-        {note.referenceArxivIds === null && (
+        {note.referenceIds === null && canFetchLinks(note) && (
           <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
             <span>この論文の引用情報はまだ取得できていません。</span>
             <button
@@ -271,6 +343,7 @@ export function NoteEditor({
         {cites.length === 0 && citedBy.length === 0 && manual.length === 0 && (
           <p className="text-xs text-zinc-500 dark:text-zinc-400">
             他のノートとの引用関係・リンクはまだありません。
+            {!canFetchLinks(note) && "手入力の論文は引用関係を自動取得できないため、手動リンクを使ってください。"}
           </p>
         )}
 
@@ -283,7 +356,7 @@ export function NoteEditor({
             >
               <option value="">手動でリンクするノートを選ぶ…</option>
               {linkCandidates.map((o) => (
-                <option key={o.arxivId} value={o.arxivId}>
+                <option key={o.id} value={o.id}>
                   {o.title}
                 </option>
               ))}
