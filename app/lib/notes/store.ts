@@ -90,49 +90,78 @@ export function updateNote(noteId: string, patch: Partial<PaperNote>): void {
   });
 }
 
-// 引用先/引用元の識別子を取得してノートに保存する。429などで失敗した場合は
-// nullのまま残し、ノート画面から再取得できるようにする。
-export async function fetchNoteLinks(
-  note: Pick<PaperNote, "id" | "arxivId" | "doi">,
-): Promise<{ ok: boolean; status: number }> {
-  const query = note.arxivId
-    ? `arxivId=${encodeURIComponent(note.arxivId)}`
-    : note.doi
-      ? `doi=${encodeURIComponent(note.doi)}`
+export type PaperLinks = {
+  self: { arxivId: string | null; doi: string | null };
+  referenceIds: string[];
+  citationIds: string[];
+};
+
+// /api/paper-linksを呼ぶ。self にはこの論文自身のarXiv IDとDOI（arXiv版と出版版の対応）が入る。
+export async function fetchPaperLinks(ids: {
+  arxivId: string | null;
+  doi: string | null;
+}): Promise<{ ok: true; links: PaperLinks } | { ok: false; status: number }> {
+  const query = ids.arxivId
+    ? `arxivId=${encodeURIComponent(ids.arxivId)}`
+    : ids.doi
+      ? `doi=${encodeURIComponent(ids.doi)}`
       : null;
-  if (!query) return { ok: true, status: 200 };
+  if (!query) return { ok: false, status: 400 };
 
   try {
     const res = await fetch(`/api/paper-links?${query}`);
     if (!res.ok) return { ok: false, status: res.status };
-    const json = (await res.json()) as { referenceIds: string[]; citationIds: string[] };
-    // 引用情報の取得は編集ではないので、updatedAtは変えない（インポート時の新旧判定を狂わせないため）。
-    updateNotesData((data) => {
-      const current = data.notes[note.id];
-      if (!current) return data;
-      return {
-        version: 2,
-        notes: {
-          ...data.notes,
-          [note.id]: { ...current, referenceIds: json.referenceIds, citationIds: json.citationIds },
-        },
-      };
-    });
-    return { ok: true, status: res.status };
+    return { ok: true, links: (await res.json()) as PaperLinks };
   } catch {
     return { ok: false, status: 0 };
   }
 }
 
-// ノートを追加し、引用関係はバックグラウンドで取得する。同じキーのノートが既にあれば何もしない。
-export function addNote(input: NewNoteInput): { created: boolean } {
+// 取得した引用関係と、新たに分かった識別子（arXiv版ならDOI、出版版ならarXiv ID）をノートに保存する。
+// 引用情報の取得は編集ではないので、updatedAtは変えない（インポート時の新旧判定を狂わせないため）。
+function applyLinks(noteId: string, links: PaperLinks) {
+  updateNotesData((data) => {
+    const current = data.notes[noteId];
+    if (!current) return data;
+    return {
+      version: 2,
+      notes: {
+        ...data.notes,
+        [noteId]: {
+          ...current,
+          arxivId: current.arxivId ?? links.self.arxivId,
+          doi: current.doi ?? links.self.doi,
+          referenceIds: links.referenceIds,
+          citationIds: links.citationIds,
+        },
+      },
+    };
+  });
+}
+
+// 引用先/引用元の識別子を取得してノートに保存する。429などで失敗した場合は
+// nullのまま残し、ノート画面から再取得できるようにする。
+export async function fetchNoteLinks(
+  note: Pick<PaperNote, "id" | "arxivId" | "doi">,
+): Promise<{ ok: boolean; status: number }> {
+  if (!canFetchLinks(note)) return { ok: true, status: 200 };
+  const result = await fetchPaperLinks(note);
+  if (!result.ok) return { ok: false, status: result.status };
+  applyLinks(note.id, result.links);
+  return { ok: true, status: 200 };
+}
+
+// ノートを追加する。引用関係（links）を既に取得済みならそのまま保存し、無ければバックグラウンドで取得する。
+// 同じキーのノートが既にあれば何もしない。
+export function addNote(input: NewNoteInput, links?: PaperLinks): { created: boolean } {
   let created = false;
   updateNotesData((data) => {
     if (data.notes[input.id]) return data;
     created = true;
     return { version: 2, notes: { ...data.notes, [input.id]: createNote(input) } };
   });
-  if (created && canFetchLinks(input)) void fetchNoteLinks(input);
+  if (created && links) applyLinks(input.id, links);
+  else if (created && canFetchLinks(input)) void fetchNoteLinks(input);
   return { created };
 }
 

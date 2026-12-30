@@ -16,8 +16,8 @@ import {
   type NoteStatus,
 } from "../lib/notes/model";
 import { buildIdentifierIndex } from "../lib/notes/graph";
-import { addNote, updateNotesData, useNotes } from "../lib/notes/store";
-import { noteKeyForDoi, paperIdentifiers } from "../lib/paper-id";
+import { addNote, fetchPaperLinks, updateNotesData, useNotes } from "../lib/notes/store";
+import { noteKeyForDoi, paperIdentifiers, parsePaperInput } from "../lib/paper-id";
 
 type View = "list" | "graph";
 
@@ -95,25 +95,42 @@ export default function NotesPage() {
     setIsAdding(true);
     setMessage(null);
     try {
-      const res = await fetch(`/api/paper?q=${encodeURIComponent(input)}`);
+      // 書誌（arXiv/Crossref）と引用関係（Semantic Scholar）を並行して取る。後者からは
+      // この論文のもう一方の識別子（arXiv版ならDOI、出版版ならarXiv ID）が分かるため、
+      // 「arXiv版のノートがあるのに出版版のDOIで追加して二重になる」のを追加前に防げる。
+      const ref = parsePaperInput(input);
+      const [res, linksResult] = await Promise.all([
+        fetch(`/api/paper?q=${encodeURIComponent(input)}`),
+        ref
+          ? fetchPaperLinks(ref.kind === "arxiv" ? { arxivId: ref.arxivId, doi: null } : { arxivId: null, doi: ref.doi })
+          : Promise.resolve(null),
+      ]);
       const json = await res.json();
       if (!res.ok) throw new Error(json.error ?? "論文の取得に失敗しました");
 
       const { paper } = json as { paper: PaperMetadata };
-      // arXiv版とDOIの両方を持つ論文を、別の識別子で二重に登録しないよう、識別子で既存ノートを探す。
+      const links = linksResult?.ok ? linksResult.links : undefined;
+      const ids = {
+        arxivId: paper.arxivId ?? links?.self.arxivId ?? null,
+        doi: paper.doi ?? links?.self.doi ?? null,
+      };
+
       const index = buildIdentifierIndex(Object.values(allNotes));
-      const existingId = paperIdentifiers(paper)
+      const existingId = paperIdentifiers(ids)
         .map((identifier) => index.get(identifier))
         .find(Boolean);
       if (existingId) {
         setAddInput("");
-        setMessage({ kind: "info", text: "この論文のノートは既にあります。" });
+        setMessage({
+          kind: "info",
+          text: `この論文のノートは既にあります（arXiv版と出版版は同じノートとして扱います）: 「${allNotes[existingId].title}」`,
+        });
         select(existingId);
         return;
       }
 
       const id = paper.arxivId ?? noteKeyForDoi(paper.doi!);
-      addNote({ id, ...paper });
+      addNote({ id, ...paper, ...ids }, links);
       setAddInput("");
       setMessage({ kind: "info", text: `「${paper.title}」を追加しました。` });
       select(id);

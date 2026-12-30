@@ -7,9 +7,11 @@ import { normalizeDoi } from "../../lib/paper-id";
 
 const SEMANTIC_SCHOLAR_API_URL = "https://api.semanticscholar.org/graph/v1/paper/";
 // 識別子だけあれば足りるため、title等は取らずレスポンスを小さくする。
-const FIELDS = "references.externalIds,citations.externalIds";
+// externalIdsはこの論文自身の識別子。arXiv版と出版版をS2は1つの論文にまとめているため、
+// arXiv IDから出版版のDOI（またはその逆）が分かり、ノートの重複判定に使える。
+const FIELDS = "externalIds,references.externalIds,citations.externalIds";
 
-type S2Response = { references?: S2Ref[]; citations?: S2Ref[] };
+type S2Response = S2Ref & { references?: S2Ref[]; citations?: S2Ref[] };
 
 // 読書ノート同士の引用関係を手元で計算するため、ある論文（arXiv IDまたはDOI）の
 // 引用先/引用元の識別子を、上位N件に絞らず全件返す。
@@ -33,7 +35,7 @@ export async function GET(request: NextRequest) {
 
   if (status === 404) {
     // Semantic Scholarに未登録の論文（投稿直後・国内の学会論文など）。引用関係は「無い」として扱う。
-    return NextResponse.json({ referenceIds: [], citationIds: [] });
+    return NextResponse.json({ self: { arxivId, doi }, referenceIds: [], citationIds: [] });
   }
 
   if (status === 429) {
@@ -47,7 +49,15 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "引用情報の取得に失敗しました" }, { status: 502 });
   }
 
+  const selfArxiv = data.externalIds?.ArXiv ? parseArxivInput(data.externalIds.ArXiv) : null;
+  const selfDoi = data.externalIds?.DOI ? normalizeDoi(data.externalIds.DOI) : null;
+
   return NextResponse.json({
+    // arXiv論文に付くarXiv自身のDOI（10.48550/arxiv.*）は出版版ではないので、doiとしては採らない。
+    self: {
+      arxivId: arxivId ?? selfArxiv,
+      doi: doi ?? (selfDoi && !selfDoi.startsWith("10.48550/") ? selfDoi : null),
+    },
     referenceIds: identifiersOf(data.references ?? []),
     citationIds: identifiersOf(data.citations ?? []),
   });

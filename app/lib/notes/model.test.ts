@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   createNote,
+  findDuplicateNotes,
+  formatPublished,
+  mergeDuplicateNotes,
+  shortLabels,
   mergeNotesData,
   noteMatchesQuery,
   parseNotesData,
@@ -154,5 +158,91 @@ describe("noteMatchesQuery", () => {
     expect(noteMatchesQuery(n, "vision contrastive")).toBe(true);
     expect(noteMatchesQuery(n, "vision diffusion")).toBe(false);
     expect(noteMatchesQuery(n, "  ")).toBe(true);
+  });
+});
+
+describe("formatPublished", () => {
+  it.each([
+    ["2023", "2023"],
+    ["2017-05", "2017/5"],
+    ["2018-01-01T00:00:00Z", "2018"],
+    ["2017-05-01T00:00:00Z", "2017/5"],
+    ["2017-12-19T00:00:00Z", "2017/12/19"],
+    ["2017-06-12T17:57:34Z", "2017/6/12"],
+  ])("formats %s as %s", (input, expected) => {
+    expect(formatPublished(input)).toBe(expected);
+  });
+
+  it("returns null for null", () => {
+    expect(formatPublished(null)).toBeNull();
+  });
+});
+
+describe("shortLabels", () => {
+  it("uses family name and year, with et al. for 3+ authors and a/b for collisions", () => {
+    const labels = shortLabels([
+      note("a", { authors: ["Kosuke Itoh", "T. Nakada"], published: "2017-12-19T00:00:00Z", title: "B title" }),
+      note("b", { authors: ["Itoh, K."], published: "2017", title: "A title" }),
+      note("c", { authors: ["Genji Kawakita", "A", "B"], published: "2024-07-10T00:00:00Z" }),
+      note("d", { authors: ["伊藤 公介"], published: "2019" }),
+      note("e", { authors: [], title: "A very long title without authors" }),
+    ]);
+    expect(labels.get("a")).toBe("Itoh 2017b");
+    expect(labels.get("b")).toBe("Itoh 2017a");
+    expect(labels.get("c")).toBe("Kawakita et al. 2024");
+    expect(labels.get("d")).toBe("伊藤 2019");
+    expect(labels.get("e")).toBe("A very long titl…");
+  });
+});
+
+describe("findDuplicateNotes / mergeDuplicateNotes", () => {
+  const arxiv = note("2308.04381", {
+    doi: "10.1038/s41598-024-65604-1",
+    status: "done",
+    tags: ["gw"],
+    fields: { ...note("x").fields, method: "GW alignment" },
+    referenceIds: ["1"],
+    manualLinks: ["other"],
+  });
+  const journal = note("doi:10.1038/s41598-024-65604-1", {
+    arxivId: null,
+    doi: "10.1038/s41598-024-65604-1",
+    venue: "Scientific Reports",
+    status: "reading",
+    tags: ["クオリア構造"],
+    fields: { ...note("x").fields, method: "Gromov-Wasserstein", memo: "出版版" },
+    referenceIds: ["2"],
+  });
+  const other = note("other", { manualLinks: ["2308.04381"] });
+  const all = data(arxiv, journal, other);
+
+  it("finds a note that shares the DOI", () => {
+    expect(findDuplicateNotes(all, journal.id).map((n) => n.id)).toEqual(["2308.04381"]);
+    expect(findDuplicateNotes(all, "other")).toEqual([]);
+  });
+
+  it("merges into the kept note without losing content, and re-points manual links", () => {
+    const merged = mergeDuplicateNotes(all, journal.id, arxiv.id, new Date("2026-12-31T00:00:00Z"));
+    const n = merged.notes[journal.id];
+    expect(merged.notes[arxiv.id]).toBeUndefined();
+    expect(n.arxivId).toBe("2308.04381");
+    expect(n.venue).toBe("Scientific Reports");
+    expect(n.status).toBe("done");
+    expect(n.tags).toEqual(["クオリア構造", "gw"]);
+    expect(n.fields.method).toBe("Gromov-Wasserstein\n\nGW alignment");
+    expect(n.fields.memo).toBe("出版版");
+    expect(n.referenceIds).toEqual(["2", "1"]);
+    expect(n.manualLinks).toEqual(["other"]);
+    expect(merged.notes.other.manualLinks).toEqual([journal.id]);
+  });
+
+  it("prefers the published version's bibliography even when merging into the arXiv note", () => {
+    const merged = mergeDuplicateNotes(all, arxiv.id, journal.id);
+    const n = merged.notes[arxiv.id];
+    expect(n.venue).toBe("Scientific Reports");
+    expect(n.title).toBe(journal.title);
+    expect(n.link).toBe(journal.link);
+    expect(n.arxivId).toBe("2308.04381");
+    expect(n.fields.method).toBe("GW alignment\n\nGromov-Wasserstein");
   });
 });

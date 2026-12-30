@@ -40,13 +40,17 @@ function formatAuthor(a: CrossrefAuthor): string | null {
   return parts.length > 0 ? parts.join(" ") : null;
 }
 
-// "date-parts"は[[年, 月, 日]]で、月・日が欠けることがある。欠けた部分は1で埋めてISO文字列にする。
+// "date-parts"は[[年, 月, 日]]で、月・日が欠けることがある。欠けた部分を1で埋めると
+// 「2023/1/1」のように実在しない精度で表示されてしまうため、"2023" / "2023-05" / 完全な日付の
+// いずれかで、分かっている精度のまま返す（表示はmodel.tsのformatPublished）。
 export function crossrefDateToIso(date: CrossrefDate | undefined): string | null {
   const parts = date?.["date-parts"]?.[0];
   const [year, month, day] = parts ?? [];
   if (!year) return null;
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `${year}-${pad(month ?? 1)}-${pad(day ?? 1)}T00:00:00Z`;
+  if (!month) return String(year);
+  if (!day) return `${year}-${pad(month)}`;
+  return `${year}-${pad(month)}-${pad(day)}T00:00:00Z`;
 }
 
 // abstractはJATS XML（<jats:p>など）で返るため、タグを除いて平文にする。

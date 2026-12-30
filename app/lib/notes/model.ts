@@ -1,5 +1,5 @@
 import { parseArxivInput } from "../arxiv-id";
-import { normalizeDoi, noteKeyForDoi } from "../paper-id";
+import { normalizeDoi, noteKeyForDoi, paperIdentifiers } from "../paper-id";
 
 // 読書ノートのデータモデルと、保存・読み込み・インポートの純粋関数。
 // 永続化（localStorage）やReactからは独立させ、ユニットテストできるようにしている。
@@ -301,4 +301,148 @@ export function noteMatchesQuery(note: PaperNote, query: string): boolean {
     .join("\n")
     .toLowerCase();
   return q.split(/\s+/).every((word) => haystack.includes(word));
+}
+
+// 発表日の表示。年だけ・年月だけの日付は、その精度のまま表示する（"2023"→「2023」）。
+// v2の初期版では年だけの入力・Crossrefの欠けた月日を1で埋めて保存していたため、
+// "YYYY-01-01T00:00:00Z"は年だけ、"YYYY-MM-01T00:00:00Z"は年月だけとして扱う
+// （arXivの日時は時刻まで入っているので、これに当てはまるのは埋めた値だけ）。
+export function formatPublished(published: string | null): string | null {
+  if (!published) return null;
+  const year = published.match(/^(\d{4})$/);
+  if (year) return year[1];
+  const yearMonth = published.match(/^(\d{4})-(\d{2})$/);
+  if (yearMonth) return `${yearMonth[1]}/${Number(yearMonth[2])}`;
+  const padded = published.match(/^(\d{4})-(\d{2})-01T00:00:00(?:\.000)?Z$/);
+  if (padded) return padded[2] === "01" ? padded[1] : `${padded[1]}/${Number(padded[2])}`;
+  const d = new Date(published);
+  return Number.isNaN(d.getTime()) ? published : d.toLocaleDateString("ja-JP", { timeZone: "UTC" });
+}
+
+export function publishedYear(published: string | null): string | null {
+  return published?.match(/^(\d{4})/)?.[1] ?? null;
+}
+
+const CJK = /[぀-ヿ㐀-鿿]/;
+
+// 著者名から姓を取り出す。"Kosuke Itoh"→"Itoh"、"Itoh, K."→"Itoh"、
+// 日本語表記（"伊藤 公介"・"伊藤"）は姓が先なので先頭を使う。
+export function familyName(author: string): string {
+  const name = author.trim();
+  if (name.includes(",")) return name.split(",")[0].trim();
+  const parts = name.split(/\s+/);
+  return CJK.test(name) ? parts[0] : parts[parts.length - 1];
+}
+
+// グラフのラベル用の短い表記（「Itoh 2017」）。タイトルは長く重なりやすいため。
+// 同じ表記の論文が複数あれば「2017a」「2017b」と区別する（文献リストの慣習と同じ）。
+export function shortLabels(notes: PaperNote[]): Map<string, string> {
+  const base = new Map<string, string>();
+  for (const n of notes) {
+    const author = n.authors[0] ? familyName(n.authors[0]) : null;
+    const year = publishedYear(n.published);
+    const label = author
+      ? `${author}${n.authors.length >= 3 ? " et al." : ""}${year ? ` ${year}` : ""}`
+      : n.title.length > 16
+        ? `${n.title.slice(0, 16)}…`
+        : n.title;
+    base.set(n.id, label);
+  }
+
+  const groups = new Map<string, PaperNote[]>();
+  for (const n of notes) {
+    const label = base.get(n.id)!;
+    groups.set(label, [...(groups.get(label) ?? []), n]);
+  }
+
+  const result = new Map<string, string>();
+  for (const [label, group] of groups) {
+    if (group.length === 1 || !/\d{4}$/.test(label)) {
+      for (const n of group) result.set(n.id, label);
+      continue;
+    }
+    // 並び順を決めるためにタイトル順にしてから a, b, c… を振る（毎回同じ割り当てになるように）
+    [...group]
+      .sort((a, b) => a.title.localeCompare(b.title))
+      .forEach((n, i) => result.set(n.id, `${label}${String.fromCharCode(97 + i)}`));
+  }
+  return result;
+}
+
+// arXiv版と出版版のように、同じ論文を指す別のノート（識別子が1つでも一致するもの）。
+export function findDuplicateNotes(data: NotesData, noteId: string): PaperNote[] {
+  const note = data.notes[noteId];
+  if (!note) return [];
+  const mine = new Set(paperIdentifiers(note));
+  if (mine.size === 0) return [];
+  return Object.values(data.notes).filter(
+    (other) => other.id !== noteId && paperIdentifiers(other).some((id) => mine.has(id)),
+  );
+}
+
+const STATUS_ORDER: Record<NoteStatus, number> = { toRead: 0, reading: 1, done: 2 };
+
+function mergeText(a: string, b: string): string {
+  const x = a.trim();
+  const y = b.trim();
+  if (!x) return b;
+  if (!y || x === y) return a;
+  return `${a}\n\n${b}`;
+}
+
+// 重複したノート（dropId）を keepId のノートに統合し、dropId を削除する。
+// 記入内容は消さずにつなげ、タグ・手動リンクは和集合、読書状況は進んでいる方を採る。
+// 書誌（タイトル・著者・発表日・掲載誌・リンク）は出版版（掲載誌のある方）を優先する。
+// 論文で引用するのは通常出版版のため。どちらにも掲載誌が無ければkeep側を使う。
+export function mergeDuplicateNotes(
+  data: NotesData,
+  keepId: string,
+  dropId: string,
+  now: Date = new Date(),
+): NotesData {
+  const keep = data.notes[keepId];
+  const drop = data.notes[dropId];
+  if (!keep || !drop || keepId === dropId) return data;
+
+  const fields = { ...keep.fields };
+  for (const key of NOTE_FIELDS) fields[key] = mergeText(keep.fields[key], drop.fields[key]);
+
+  const unionOrNull = (a: string[] | null, b: string[] | null) =>
+    a === null && b === null ? null : Array.from(new Set([...(a ?? []), ...(b ?? [])]));
+
+  const biblio = !keep.venue && drop.venue ? drop : keep;
+  const other = biblio === keep ? drop : keep;
+
+  const merged: PaperNote = {
+    ...keep,
+    title: biblio.title,
+    arxivId: keep.arxivId ?? drop.arxivId,
+    doi: biblio.doi ?? other.doi,
+    venue: biblio.venue,
+    summary: biblio.summary ?? other.summary,
+    published: biblio.published ?? other.published,
+    authors: biblio.authors.length > 0 ? biblio.authors : other.authors,
+    link: biblio.link || other.link,
+    status: STATUS_ORDER[drop.status] > STATUS_ORDER[keep.status] ? drop.status : keep.status,
+    tags: normalizeTags([...keep.tags, ...drop.tags]),
+    fields,
+    referenceIds: unionOrNull(keep.referenceIds, drop.referenceIds),
+    citationIds: unionOrNull(keep.citationIds, drop.citationIds),
+    manualLinks: Array.from(new Set([...keep.manualLinks, ...drop.manualLinks])).filter(
+      (l) => l !== keepId && l !== dropId,
+    ),
+    createdAt: keep.createdAt < drop.createdAt ? keep.createdAt : drop.createdAt,
+    updatedAt: now.toISOString(),
+  };
+
+  // 他のノートからdrop側への手動リンクは、keep側へ付け替える。手動リンクは双方向に保存しているので、
+  // drop側を指していたノートはちょうどdrop.manualLinksに並んでいるノートになる。
+  const withoutDrop = removeNote({ version: 2, notes: { ...data.notes, [keepId]: merged } }, dropId);
+  for (const id of drop.manualLinks) {
+    const n = withoutDrop.notes[id];
+    if (n && id !== keepId && !n.manualLinks.includes(keepId)) {
+      withoutDrop.notes[id] = { ...n, manualLinks: [...n.manualLinks, keepId] };
+    }
+  }
+  return withoutDrop;
 }

@@ -2,7 +2,14 @@
 
 import { useMemo, useState } from "react";
 import { buildNoteEdges, layoutGraph, type NoteEdge } from "../../lib/notes/graph";
-import { NOTE_STATUS_LABELS, NOTE_STATUSES, type NoteStatus, type PaperNote } from "../../lib/notes/model";
+import {
+  NOTE_STATUS_LABELS,
+  NOTE_STATUSES,
+  formatPublished,
+  shortLabels,
+  type NoteStatus,
+  type PaperNote,
+} from "../../lib/notes/model";
 
 const WIDTH = 640;
 const HEIGHT = 460;
@@ -15,10 +22,6 @@ export const STATUS_COLORS: Record<NoteStatus, string> = {
   reading: "var(--notes-status-reading)",
   done: "var(--notes-status-done)",
 };
-
-function truncate(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}…` : text;
-}
 
 // 辺の端点をノードの円周で止める（矢印が円に隠れないように）。
 function trimmedLine(x1: number, y1: number, x2: number, y2: number, trim: number) {
@@ -66,6 +69,8 @@ export function NotesGraph({
   }, [structureKey, includeTags]);
 
   const notesById = new Map(notes.map((n) => [n.id, n]));
+  // ラベルは「Itoh 2017」形式。タイトルは長く、ノードが近いと重なって読めないため。全文はツールチップに出す。
+  const labels = useMemo(() => shortLabels(notes), [notes]);
   const focusId = hoveredId ?? selectedId;
   const neighborIds = new Set(
     focusId
@@ -191,7 +196,7 @@ export function NotesGraph({
                     paintOrder="stroke"
                     className="pointer-events-none fill-zinc-700 dark:fill-zinc-300"
                   >
-                    {truncate(n.title, 28)}
+                    {labels.get(n.id)}
                   </text>
                 )}
               </g>
@@ -211,7 +216,8 @@ export function NotesGraph({
             <p className="font-medium text-zinc-900 dark:text-zinc-100">{hovered.title}</p>
             <p className="mt-1 text-zinc-500 dark:text-zinc-400">
               {NOTE_STATUS_LABELS[hovered.status]}
-              {hovered.published ? ` ・ ${hovered.published.slice(0, 7)}` : ""}
+              {hovered.published ? ` ・ ${formatPublished(hovered.published)}` : ""}
+              {hovered.venue ? ` ・ ${hovered.venue}` : ""}
             </p>
             {hovered.tags.length > 0 && (
               <p className="mt-1 text-zinc-500 dark:text-zinc-400">#{hovered.tags.join(" #")}</p>

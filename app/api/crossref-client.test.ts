@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import { crossrefDateToIso, parseCrossrefWork, stripJats } from "./crossref-client";
 
 describe("crossrefDateToIso", () => {
-  it("fills missing month/day with 1", () => {
-    expect(crossrefDateToIso({ "date-parts": [[2017, 5]] })).toBe("2017-05-01T00:00:00Z");
-    expect(crossrefDateToIso({ "date-parts": [[2006]] })).toBe("2006-01-01T00:00:00Z");
+  it("keeps the known precision instead of padding month/day", () => {
+    expect(crossrefDateToIso({ "date-parts": [[2017, 12, 19]] })).toBe("2017-12-19T00:00:00Z");
+    expect(crossrefDateToIso({ "date-parts": [[2017, 5]] })).toBe("2017-05");
+    expect(crossrefDateToIso({ "date-parts": [[2006]] })).toBe("2006");
     expect(crossrefDateToIso({ "date-parts": [[null]] })).toBeNull();
     expect(crossrefDateToIso(undefined)).toBeNull();
   });
@@ -32,7 +33,7 @@ describe("parseCrossrefWork", () => {
       doi: "10.1016/j.cortex.2017.02.004",
       title: "Online neural monitoring",
       authors: ["Laura J. Batterink", "Consortium X"],
-      published: "2017-05-01T00:00:00Z",
+      published: "2017-05",
       venue: "Cortex",
       summary: null,
       link: "https://doi.org/10.1016/j.cortex.2017.02.004",

@@ -30,7 +30,7 @@ export function ManualAddForm({ onAdded }: { onAdded: (id: string, title: string
         .split(/[,、]/)
         .map((a) => a.trim())
         .filter(Boolean),
-      published: /^\d{4}$/.test(year.trim()) ? `${year.trim()}-01-01T00:00:00Z` : null,
+      published: /^\d{4}$/.test(year.trim()) ? year.trim() : null,
       venue: venue.trim() || null,
       summary: null,
       link: link.trim(),
