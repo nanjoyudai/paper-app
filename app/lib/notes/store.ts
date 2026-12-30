@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from "react";
 import {
   EMPTY_NOTES,
+  canFetchLinks,
   createNote,
   parseNotesData,
   serializeNotesData,
@@ -78,37 +79,42 @@ export function useNotes(): NotesData | null {
   return useSyncExternalStore<NotesData | null>(subscribe, getSnapshot, getServerSnapshot);
 }
 
-export function updateNote(arxivId: string, patch: Partial<PaperNote>): void {
+export function updateNote(noteId: string, patch: Partial<PaperNote>): void {
   updateNotesData((data) => {
-    const note = data.notes[arxivId];
+    const note = data.notes[noteId];
     if (!note) return data;
     return {
-      version: 1,
-      notes: { ...data.notes, [arxivId]: { ...note, ...patch, updatedAt: new Date().toISOString() } },
+      version: 2,
+      notes: { ...data.notes, [noteId]: { ...note, ...patch, updatedAt: new Date().toISOString() } },
     };
   });
 }
 
-// 引用先/引用元のarXiv IDを取得してノートに保存する。429などで失敗した場合は
+// 引用先/引用元の識別子を取得してノートに保存する。429などで失敗した場合は
 // nullのまま残し、ノート画面から再取得できるようにする。
-export async function fetchNoteLinks(arxivId: string): Promise<{ ok: boolean; status: number }> {
+export async function fetchNoteLinks(
+  note: Pick<PaperNote, "id" | "arxivId" | "doi">,
+): Promise<{ ok: boolean; status: number }> {
+  const query = note.arxivId
+    ? `arxivId=${encodeURIComponent(note.arxivId)}`
+    : note.doi
+      ? `doi=${encodeURIComponent(note.doi)}`
+      : null;
+  if (!query) return { ok: true, status: 200 };
+
   try {
-    const res = await fetch(`/api/paper-links?arxivId=${encodeURIComponent(arxivId)}`);
+    const res = await fetch(`/api/paper-links?${query}`);
     if (!res.ok) return { ok: false, status: res.status };
-    const json = (await res.json()) as { referenceArxivIds: string[]; citationArxivIds: string[] };
+    const json = (await res.json()) as { referenceIds: string[]; citationIds: string[] };
     // 引用情報の取得は編集ではないので、updatedAtは変えない（インポート時の新旧判定を狂わせないため）。
     updateNotesData((data) => {
-      const note = data.notes[arxivId];
-      if (!note) return data;
+      const current = data.notes[note.id];
+      if (!current) return data;
       return {
-        version: 1,
+        version: 2,
         notes: {
           ...data.notes,
-          [arxivId]: {
-            ...note,
-            referenceArxivIds: json.referenceArxivIds,
-            citationArxivIds: json.citationArxivIds,
-          },
+          [note.id]: { ...current, referenceIds: json.referenceIds, citationIds: json.citationIds },
         },
       };
     });
@@ -118,19 +124,19 @@ export async function fetchNoteLinks(arxivId: string): Promise<{ ok: boolean; st
   }
 }
 
-// ノートを追加し、引用関係はバックグラウンドで取得する。既にあれば何もしない。
+// ノートを追加し、引用関係はバックグラウンドで取得する。同じキーのノートが既にあれば何もしない。
 export function addNote(input: NewNoteInput): { created: boolean } {
   let created = false;
   updateNotesData((data) => {
-    if (data.notes[input.arxivId]) return data;
+    if (data.notes[input.id]) return data;
     created = true;
-    return { version: 1, notes: { ...data.notes, [input.arxivId]: createNote(input) } };
+    return { version: 2, notes: { ...data.notes, [input.id]: createNote(input) } };
   });
-  if (created) void fetchNoteLinks(input.arxivId);
+  if (created && canFetchLinks(input)) void fetchNoteLinks(input);
   return { created };
 }
 
-export function useHasNote(arxivId: string | null): boolean {
+export function useHasNote(noteId: string | null): boolean {
   const data = useNotes();
-  return Boolean(arxivId && data?.notes[arxivId]);
+  return Boolean(noteId && data?.notes[noteId]);
 }
