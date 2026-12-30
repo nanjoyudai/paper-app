@@ -12,10 +12,20 @@ import {
   type PaperNote,
 } from "./model";
 
-function note(arxivId: string, overrides: Partial<PaperNote> = {}): PaperNote {
+function note(id: string, overrides: Partial<PaperNote> = {}): PaperNote {
   return {
     ...createNote(
-      { arxivId, title: `Paper ${arxivId}`, authors: ["A. Author"], published: null, summary: null, link: "" },
+      {
+        id,
+        arxivId: id,
+        doi: null,
+        title: `Paper ${id}`,
+        authors: ["A. Author"],
+        published: null,
+        venue: null,
+        summary: null,
+        link: `https://arxiv.org/abs/${id}`,
+      },
       new Date("2026-01-01T00:00:00Z"),
     ),
     ...overrides,
@@ -23,7 +33,7 @@ function note(arxivId: string, overrides: Partial<PaperNote> = {}): PaperNote {
 }
 
 function data(...notes: PaperNote[]): NotesData {
-  return { version: 1, notes: Object.fromEntries(notes.map((n) => [n.arxivId, n])) };
+  return { version: 2, notes: Object.fromEntries(notes.map((n) => [n.id, n])) };
 }
 
 describe("parseTagInput", () => {
@@ -39,19 +49,63 @@ describe("parseNotesData / serializeNotesData", () => {
   });
 
   it("returns empty data for invalid JSON", () => {
-    expect(parseNotesData("{not json")).toEqual({ version: 1, notes: {} });
+    expect(parseNotesData("{not json")).toEqual({ version: 2, notes: {} });
   });
 
   it("accepts a bare array and fills defaults for missing fields", () => {
-    const result = parseNotesData(JSON.stringify([{ arxivId: "1", title: "T", status: "bogus" }]));
-    expect(result.notes["1"].status).toBe("toRead");
-    expect(result.notes["1"].fields.method).toBe("");
-    expect(result.notes["1"].referenceArxivIds).toBeNull();
+    const result = parseNotesData(JSON.stringify([{ arxivId: "1706.03762", title: "T", status: "bogus" }]));
+    const n = result.notes["1706.03762"];
+    expect(n.status).toBe("toRead");
+    expect(n.fields.method).toBe("");
+    expect(n.referenceIds).toBeNull();
+    expect(n.link).toBe("https://arxiv.org/abs/1706.03762");
   });
 
-  it("drops entries without arxivId or title", () => {
-    const result = parseNotesData(JSON.stringify([{ title: "no id" }, { arxivId: "2" }, null]));
+  it("drops entries without a title", () => {
+    const result = parseNotesData(JSON.stringify([{ arxivId: "2" }, null, "x"]));
     expect(result.notes).toEqual({});
+  });
+
+  it("migrates v1 notes (arxivId key, referenceArxivIds)", () => {
+    const v1 = {
+      version: 1,
+      notes: {
+        "1810.04805": {
+          arxivId: "1810.04805",
+          title: "BERT",
+          status: "done",
+          referenceArxivIds: ["1706.03762"],
+          citationArxivIds: [],
+          manualLinks: [],
+          updatedAt: "2026-12-30T00:00:00Z",
+        },
+      },
+    };
+    const n = parseNotesData(JSON.stringify(v1)).notes["1810.04805"];
+    expect(n.id).toBe("1810.04805");
+    expect(n.doi).toBeNull();
+    expect(n.referenceIds).toEqual(["1706.03762"]);
+    expect(n.status).toBe("done");
+  });
+
+  it("builds keys for hand-written imports with only a DOI or only a title", () => {
+    const result = parseNotesData(
+      JSON.stringify([
+        { title: "Synesthesia study", doi: "https://doi.org/10.1016/J.X.2017.1" },
+        { title: "国内学会の論文", venue: "日本心理学会大会" },
+      ]),
+    );
+    const doiNote = result.notes["doi:10.1016/j.x.2017.1"];
+    expect(doiNote.link).toBe("https://doi.org/10.1016/j.x.2017.1");
+    expect(doiNote.referenceIds).toBeNull();
+
+    const manual = Object.values(result.notes).find((n) => n.title === "国内学会の論文")!;
+    expect(manual.id).toMatch(/^manual:/);
+    expect(manual.venue).toBe("日本心理学会大会");
+    // 引用関係を引けないので「未取得」ではなく「関係なし」
+    expect(manual.referenceIds).toEqual([]);
+    // 同じタイトルを再度読み込んでも同じキーになる
+    expect(parseNotesData(JSON.stringify([{ title: "国内学会の論文" }])).notes[manual.id]).toBeDefined();
   });
 });
 

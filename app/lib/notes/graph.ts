@@ -1,3 +1,4 @@
+import { paperIdentifiers } from "../paper-id";
 import type { PaperNote } from "./model";
 
 // ノート同士の関係グラフ。辺は3種類:
@@ -17,15 +18,27 @@ function undirectedKey(a: string, b: string): string {
   return a < b ? `${a}|${b}` : `${b}|${a}`;
 }
 
+// 識別子（arXiv ID / "doi:<doi>"）から、その論文のノートのキーを引く表。
+// arXiv版とDOIの両方を持つ論文も、どちらの識別子で参照されても同じノートに解決できる。
+export function buildIdentifierIndex(notes: PaperNote[]): Map<string, string> {
+  const index = new Map<string, string>();
+  for (const note of notes) {
+    index.set(note.id, note.id);
+    for (const identifier of paperIdentifiers(note)) index.set(identifier, note.id);
+  }
+  return index;
+}
+
 export function buildNoteEdges(notes: PaperNote[], options: { includeTags: boolean }): NoteEdge[] {
-  const ids = new Set(notes.map((n) => n.arxivId));
+  const ids = new Set(notes.map((n) => n.id));
+  const byIdentifier = buildIdentifierIndex(notes);
   const edges: NoteEdge[] = [];
 
   // A→B（AがBを引用）は「AのreferencesにB」「BのcitationsにA」のどちらからでも分かる。
   // 片方の論文だけ取得に成功している場合でも辺を拾えるよう、両方を見て重複を除く。
   const citationKeys = new Set<string>();
-  const addCitation = (from: string, to: string) => {
-    if (from === to || !ids.has(from) || !ids.has(to)) return;
+  const addCitation = (from: string | undefined, to: string | undefined) => {
+    if (!from || !to || from === to) return;
     const key = `${from}>${to}`;
     if (citationKeys.has(key)) return;
     citationKeys.add(key);
@@ -33,18 +46,18 @@ export function buildNoteEdges(notes: PaperNote[], options: { includeTags: boole
   };
 
   for (const note of notes) {
-    for (const ref of note.referenceArxivIds ?? []) addCitation(note.arxivId, ref);
-    for (const citing of note.citationArxivIds ?? []) addCitation(citing, note.arxivId);
+    for (const ref of note.referenceIds ?? []) addCitation(note.id, byIdentifier.get(ref));
+    for (const citing of note.citationIds ?? []) addCitation(byIdentifier.get(citing), note.id);
   }
 
   const manualKeys = new Set<string>();
   for (const note of notes) {
     for (const other of note.manualLinks) {
-      if (other === note.arxivId || !ids.has(other)) continue;
-      const key = undirectedKey(note.arxivId, other);
+      if (other === note.id || !ids.has(other)) continue;
+      const key = undirectedKey(note.id, other);
       if (manualKeys.has(key)) continue;
       manualKeys.add(key);
-      edges.push({ from: note.arxivId, to: other, kind: "manual", weight: 1 });
+      edges.push({ from: note.id, to: other, kind: "manual", weight: 1 });
     }
   }
 
@@ -53,7 +66,7 @@ export function buildNoteEdges(notes: PaperNote[], options: { includeTags: boole
       for (let j = i + 1; j < notes.length; j++) {
         const shared = notes[i].tags.filter((t) => notes[j].tags.includes(t)).length;
         if (shared > 0) {
-          edges.push({ from: notes[i].arxivId, to: notes[j].arxivId, kind: "tag", weight: shared });
+          edges.push({ from: notes[i].id, to: notes[j].id, kind: "tag", weight: shared });
         }
       }
     }
