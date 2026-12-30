@@ -72,7 +72,44 @@ arXivに公開されている論文をキーワードで検索し、タイトル
   - **シミュレーション中は枠でクリップせず、最後に縦横同じ倍率で枠に収める**: 最初は毎ステップ枠内に押し込んでいたが、ノードが枠の端に溜まって重なることが実際の画面で分かったため変更した。
 - **配色**: 読書状況（読みたい／読書中／読了）は、関係マップで`dataviz` skillのvalidatorを通した3色をそのまま使う（ライト/ダーク両方でCVD分離・明度帯はPASS）。ライトモードでは緑・黄の背景とのコントラストが3:1未満（WARN）のため、ノードには必ず文字ラベル（背景色の縁取り付き）と凡例を添え、色だけに頼らない。一覧ビューがグラフの表形式の代替を兼ねる。
 - **URL貼り付けは表記ゆれを吸収**: `parseArxivInput`（`app/lib/arxiv-id.ts`）で`abs`/`pdf`/`html`のURL、バージョン番号付き、`arXiv:`プレフィックス、旧形式ID（`hep-th/9901001`）を受け付ける。
+- **arXiv以外の論文（DOI・手入力）にも対応**（v2）: 共感覚研究のように主要な論文が学術誌・国内学会にあり、arXivに載っていない分野では、arXiv専用のままでは使えなかった。
+  - **ノートのキーを`id`に一般化**: arXiv論文は従来通りarXiv IDそのもの（検索画面の「ノートを開く」リンクや既存データと互換）、DOIのみの論文は`doi:<doi>`、手入力の論文は`manual:<uuid>`。`arxivId`・`doi`はキーとは別の項目として持つ。
+  - **DOIの書誌はCrossref REST API**（APIキー不要、`app/api/crossref-client.ts`）から取る。Crossrefは連絡先付きのUser-Agentを推奨しているが、個人のメールアドレスは送らず、アプリのURLで識別できるようにしている。abstractはJATS XMLで返るため平文に直す（無い論文も多い）。
+  - **引用関係は識別子の集合で照合**: 同じ論文がarXiv版とDOIの両方を持つことがあるため、引用先/引用元はarXiv IDと`doi:<doi>`の両方を識別子として保存し（`app/api/s2-identifiers.ts`）、ノート側もarXiv ID・DOIのどちらでも引けるよう索引を作る（`buildIdentifierIndex`）。学術誌の論文がarXiv論文をDOIで引用していても辺がつながる。ノート追加時の重複判定にも同じ索引を使う。
+  - **`/api/paper-links`はDBキャッシュを使わない**: `citations`テーブルはarXiv IDしか保存していない（DOIの列が無い）ため、DBキャッシュ経由だとDOIで照合すべき辺が欠ける。識別子だけの軽いfieldsでSemantic Scholarを直接（メモリキャッシュ付きで）引くようにした。`/api/citations`とキャッシュを共有しなくなるトレードオフはあるが、照合の正しさを優先した。
+  - **手入力の論文は引用関係を自動取得できない**ので「未取得」ではなく「関係なし」で始め、再取得ボタンも出さない。手動リンクでつなぐ。
+  - **既存データの自動変換**: localStorageやエクスポートしたv1形式（`arxivId`がキー、`referenceArxivIds`）は、`sanitizeNote`が読み込み時にv2へ変換する。保存キー（`paper-app:notes:v1`）は変えていない（変えると既存ノートが見えなくなるため）。
 - 選択中のノートはURLの`?id=`に反映し、リロードや検索画面の「ノートを開く」リンクで同じノートを開ける。
+
+### インポート用JSONの形式
+
+「読み込み」は、書き出したファイルだけでなく手で作ったJSONも受け付ける（他のツールやAIで論文リストからノートをまとめて作る用途）。`{ "version": 2, "notes": { ... } }`形式か、ノートの配列のどちらでもよい。必須は`title`だけで、それ以外は省略すると既定値で埋まる。
+
+```json
+[
+  {
+    "doi": "10.1038/s41598-017-18150-y",
+    "title": "Musical pitch classes have rainbow hues in pitch class-color synesthesia",
+    "authors": ["Kosuke Itoh", "Honami Sakata", "Ingrid L. Kwee", "Tsutomu Nakada"],
+    "published": "2017-12-19",
+    "venue": "Scientific Reports",
+    "status": "toRead",
+    "tags": ["2ステップ仮説"],
+    "fields": {
+      "problem": "", "method": "", "datasets": "", "results": "", "questions": "",
+      "memo": "抄録のみ確認"
+    }
+  },
+  { "arxivId": "2308.04381", "title": "..." },
+  { "title": "DOIの無い国内学会の発表", "authors": ["伊藤"], "venue": "日本認知科学会大会" }
+]
+```
+
+- **キー**: `id`が無ければ`arxivId`→`doi:<doi>`→`manual:<タイトルのハッシュ>`の順に決まる。同じタイトルの手入力論文を2回読み込んでも二重にならない。
+- **`status`**: `toRead`（読みたい）／`reading`（読書中）／`done`（読了）。
+- **`fields`**: `problem`（解きたい問題）／`method`（手法）／`datasets`（データセット・実験設定）／`results`（結果）／`questions`（疑問点・限界）／`memo`（自由メモ）。
+- **引用関係**（`referenceIds`/`citationIds`）は書かなくてよい。arXiv ID・DOIのある論文は、ノート画面の「取得する」で後から取れる。
+- 同じキーのノートが既にある場合は`updatedAt`が新しい方が残る。`updatedAt`を書かないと古い扱いになり、手元のノートは上書きされない。
 
 ## 実装済み機能
 
@@ -95,9 +132,9 @@ arXivに公開されている論文をキーワードで検索し、タイトル
   - 引用関係ではなく、Semantic Scholar側のモデルが算出した「似ている論文」を`sortBy`の基準で並べて返す
 - トップページ（`app/page.tsx`）: キーワードを複数追加できる検索フォーム（AND/OR切り替え、並び順選択付き）と、タイトル・著者・公開日・abstract・引用関係／類似論文／関係マップの開閉ボタンを表示する結果一覧（`app/components/PaperCard.tsx`）、および「もっと読み込む」によるページネーション
 - 関係マップ（`app/components/RelationMap.tsx`）: 選んだ論文を中心に、引用している論文・引用されている論文・類似論文をSVGの時系列レイアウト（縦軸＝発表時期、横3レーン）で可視化。近い時期の論文はグループ化して横に並べ、先行研究／後続研究は選んだ論文の発表時期を表す基準線を越えない配置になっている。ノードの大きさは被引用数、色はカテゴリを表す。デスクトップではホバー、タッチデバイスでは1回目のタップで詳細ツールチップを表示し、もう一度クリック/タップするとこのサイト内でその論文を検索、論文名をクリックするとarXivのページへ移動する。
-- `GET /api/paper`: arXiv IDまたはURL（`arxivId`）を1つ受け取り、arXiv APIの`id_list`でその論文のメタデータを返すRoute Handler（`app/api/paper/route.ts`）。存在しないIDは404
-- `GET /api/paper-links`: ある論文の引用先/引用元のうち、arXiv IDを持つものを全件返すRoute Handler（`app/api/paper-links/route.ts`）。読書ノート同士の引用関係の計算に使う。S2に未登録の論文（404）は「引用関係なし」として空配列を返す
-- 読書ノート（`app/notes/page.tsx`）: arXivのURL/ID貼り付け、または検索結果の「ノートに追加」でノートを作成。定型6項目の記入欄・読書状況・タグ・手動リンク、テキスト/状況/タグでの絞り込み、一覧と関係グラフ（`app/components/notes/NotesGraph.tsx`）の切り替え、JSONの書き出し/読み込みに対応。データはブラウザのlocalStorageに保存
+- `GET /api/paper`: arXiv ID・URL、またはDOI・doi.orgのURL（`q`、互換のため`arxivId`も可）を1つ受け取り、その論文のメタデータ（`arxivId`/`doi`/`title`/`authors`/`published`/`venue`/`summary`/`link`）を返すRoute Handler（`app/api/paper/route.ts`）。arXivは`id_list`、DOIはCrossrefから取得。見つからなければ404
+- `GET /api/paper-links`: ある論文（`arxivId`または`doi`）の引用先/引用元の識別子（arXiv IDと`doi:<doi>`）を全件返すRoute Handler（`app/api/paper-links/route.ts`）。読書ノート同士の引用関係の計算に使う。S2に未登録の論文（404）は「引用関係なし」として空配列を返す
+- 読書ノート（`app/notes/page.tsx`）: arXivのURL/ID・DOIの貼り付け、手入力、または検索結果の「ノートに追加」でノートを作成。定型6項目の記入欄・読書状況・タグ・手動リンク、テキスト/状況/タグでの絞り込み、一覧と関係グラフ（`app/components/notes/NotesGraph.tsx`）の切り替え、JSONの書き出し/読み込みに対応。データはブラウザのlocalStorageに保存
 - Postgres（Neon）DBキャッシュ層（`app/lib/db/`）: arXiv検索結果とSemantic Scholarの引用関係/類似論文をDBにupsertし、TTL内なら外部APIを一切叩かずDBから返す。`DATABASE_URL`未設定時は自動的に無効化され、これまで通り外部APIを直接叩く（後方互換）。詳細は下記「データベースキャッシュ層（Phase 1）」を参照。
 
 ## ディレクトリ構成
@@ -119,12 +156,16 @@ app/
   notes/layout.tsx                  読書ノート画面のmetadata
   components/notes/NoteEditor.tsx   ノート1件の編集フォーム（定型欄・状況・タグ・関連ノート・手動リンク）
   components/notes/NotesGraph.tsx   ノート同士の関係グラフ（SVG）
-  api/paper/route.ts                arXiv ID/URLから1件のメタデータを返すRoute Handler
-  api/paper-links/route.ts          引用先/引用元のarXiv IDを全件返すRoute Handler
-  api/s2-citations.ts               S2の引用関係取得（DBキャッシュ→S2→DB書き戻し）。/api/citationsと/api/paper-linksで共有
+  components/notes/ManualAddForm.tsx DOIの無い論文の手入力フォーム
+  api/paper/route.ts                arXiv ID/URL・DOIから1件のメタデータを返すRoute Handler
+  api/paper-links/route.ts          引用先/引用元の識別子（arXiv ID・DOI）を全件返すRoute Handler
+  api/crossref-client.ts            Crossref REST APIからDOIの書誌情報を取得・整形
+  api/s2-identifiers.ts             S2の論文一覧からarXiv ID・DOIの識別子を取り出す
+  api/s2-citations.ts               S2の引用関係取得（DBキャッシュ→S2→DB書き戻し）。/api/citationsが使う
   api/arxiv-parse.ts                arXiv Atomフィードのパース。/api/searchと/api/paperで共有
   lib/arxiv-id.ts                   Paper.id（arXiv abs URL）からarXiv IDを取り出す共有関数、貼り付けられたID/URLの解釈
-  lib/notes/model.ts                ノートのデータモデルと純粋関数（検証・統合・手動リンク・検索）
+  lib/paper-id.ts                   DOIの正規化、貼り付けられたID/URLの判別（arXiv/DOI）、識別子の形式
+  lib/notes/model.ts                ノートのデータモデルと純粋関数（検証・v1からの変換・統合・手動リンク・検索）
   lib/notes/graph.ts                ノート間の辺の計算と、決定的な力学レイアウト
   lib/notes/store.ts                localStorageへの保存とReactからの購読（useSyncExternalStore）
   lib/db/schema.ts                  Drizzleスキーマ定義（papers/authors/paper_authors/citations/recommendations）
@@ -391,6 +432,15 @@ CREATE INDEX ON papers USING gin (search_tsv);
 - **実際の画面で見つけて直した点**: 最初の実装では力学レイアウトの各ステップでノードを枠内に押し込んでいたため、ノードが枠の端に溜まり、辺がラベルの上を横切っていた。シミュレーション後にまとめて枠に収める方式に変え、ラベルに背景色の縁取りを付けた。
 - テスト: `parseArxivInput`、ノートの検証・統合・手動リンク・検索、辺の計算（両側からの判定・重複排除）、レイアウト（枠内に収まる・決定的・つながったノードが近い）をVitestで追加。
 - 見送った案: グラフ描画ライブラリ（react-force-graph等。関係マップと同じ理由でSVG自前実装）、LLMによる要約の自動記入（外部APIの追加と、「読んで自分で書く」ことの価値を損なうため。今後の検討事項）。
+
+### 2026-12-30: 読書ノートをDOI・手入力の論文に対応（v2）
+- 動機: 共感覚研究の論文リストを読書ノートに入れようとしたところ、arXiv版があるのは1本だけで、残りは学術誌・国内学会の論文だった。arXiv専用のままでは研究分野によってはほとんど使えないことが、実際の利用で分かった。
+- **DOIで追加**: Crossref REST APIから書誌（タイトル・著者・発表日・掲載誌・abstract）を取得。`/api/paper`は`q`でarXiv/DOIのどちらでも受け付ける。
+- **手入力で追加**: DOIの無い論文向けに、タイトル・著者・発表年・掲載誌・URLを入れるフォームを追加。ノート画面から書誌情報を後で直すこともできる。
+- **DOIでの引用関係**: Semantic Scholarは`DOI:`でも引けるため、学術誌の論文同士・学術誌とarXivの論文の間でも引用の矢印が出る（例: Itoh et al. 2017 → Ward 2006）。
+- **データ形式v2**: ノートのキーを`id`に一般化し、v1のデータは自動変換。インポート用JSONの形式をREADMEに明記（手で作ったJSONも`title`さえあれば読み込める）。
+- **実際の画面で見つけて直した点**: ノート画面の一覧がまだ`arxivId`をキーにしていたため、DOI・手入力のノート（`arxivId`が`null`）がクリックしても選択できず、全部が選択中の枠で表示されていた。`select`が`null`も受け付ける型だったため型チェックでは検出できず、ブラウザでの動作確認で発見した。
+- テスト: DOIの正規化・判別、Crossrefレスポンスの整形、S2識別子の抽出、v1からの変換、DOI/タイトルのみのインポート、DOIを介した辺の照合を追加。
 
 ## Getting Started
 
