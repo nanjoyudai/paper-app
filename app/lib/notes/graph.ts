@@ -64,6 +64,32 @@ export function buildNoteEdges(notes: PaperNote[], options: { includeTags: boole
 
 export type LaidOutNode = { id: string; x: number; y: number };
 
+const GRAVITY = 0.6;
+
+// 配置結果を縦横同じ倍率で拡大縮小し、枠の中央に収める（縦横で倍率を変えると距離の比が歪むため）。
+function fitToBounds(
+  xs: number[],
+  ys: number[],
+  { width, height, padding }: { width: number; height: number; padding: number },
+) {
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  const spanX = maxX - minX;
+  const spanY = maxY - minY;
+  const availW = width - 2 * padding;
+  const availH = height - 2 * padding;
+  const scale = Math.min(spanX > 0 ? availW / spanX : Infinity, spanY > 0 ? availH / spanY : Infinity, 1.5);
+  const s = Number.isFinite(scale) ? scale : 1;
+  const offsetX = padding + (availW - spanX * s) / 2;
+  const offsetY = padding + (availH - spanY * s) / 2;
+  for (let i = 0; i < xs.length; i++) {
+    xs[i] = offsetX + (xs[i] - minX) * s;
+    ys[i] = offsetY + (ys[i] - minY) * s;
+  }
+}
+
 // 依存ライブラリを増やさないための、素朴な力学モデル（Fruchterman–Reingold）。
 // ノートは多くても数百件程度の想定なので O(n^2) の反発計算で十分。
 // 乱数を使わず初期配置を円周上に決めるため、同じ入力なら毎回同じ配置になる
@@ -139,12 +165,13 @@ export function layoutGraph(
       dy[b] += (ddy / dist) * force;
     }
 
-    // どこにもつながっていないノートが画面外へ飛んでいかないよう、中心へ弱く引き戻す。
+    // どこにもつながっていないノートが遠くへ離れていかないよう、中心へ弱く引き戻す。
     for (let i = 0; i < n; i++) {
-      dx[i] += (cx - xs[i]) * 0.05 * (k / 10);
-      dy[i] += (cy - ys[i]) * 0.05 * (k / 10);
+      dx[i] += (cx - xs[i]) * GRAVITY;
+      dy[i] += (cy - ys[i]) * GRAVITY;
     }
 
+    // 計算中は枠で切り詰めない（枠に押し付けると端にノードが溜まるため）。最後にまとめて枠へ収める。
     for (let i = 0; i < n; i++) {
       const disp = Math.hypot(dx[i], dy[i]);
       if (disp > 0) {
@@ -152,12 +179,11 @@ export function layoutGraph(
         xs[i] += (dx[i] / disp) * step;
         ys[i] += (dy[i] / disp) * step;
       }
-      xs[i] = Math.min(width - padding, Math.max(padding, xs[i]));
-      ys[i] = Math.min(height - padding, Math.max(padding, ys[i]));
     }
 
     temperature -= cooling;
   }
 
+  fitToBounds(xs, ys, { width, height, padding });
   return ids.map((id, i) => ({ id, x: xs[i], y: ys[i] }));
 }

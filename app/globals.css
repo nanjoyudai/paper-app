@@ -20,6 +20,13 @@
   --relation-map-recommendation: #eda100;
   --relation-map-center: #171717;
   --relation-map-surface: #fcfcfb;
+  /* 読書ノートの状況（読みたい/読書中/読了）。関係マップと同じ検証済み3色を同じ順で使う。
+     明るい背景では緑・黄のコントラストが3:1未満のため、グラフでは必ず文字ラベルと凡例を併記する。 */
+  --notes-status-to-read: #eda100;
+  --notes-status-reading: #2a78d6;
+  --notes-status-done: #1baf7a;
+  --notes-edge-strong: #71717a;
+  --notes-edge-weak: #a1a1aa;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -31,6 +38,11 @@
     --relation-map-recommendation: #c98500;
     --relation-map-center: #ededed;
     --relation-map-surface: #1a1a19;
+    --notes-status-to-read: #c98500;
+    --notes-status-reading: #3987e5;
+    --notes-status-done: #199e70;
+    --notes-edge-strong: #a1a1aa;
+    --notes-edge-weak: #52525b;
   }
 }
 

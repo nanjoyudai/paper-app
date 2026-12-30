@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useMemo, useState } from "react";
 import type { Paper } from "../api/search/route";
 import type { RelatedPaper } from "../api/citations/route";
@@ -7,6 +8,7 @@ import { ALLOWED_LIMITS, DEFAULT_LIMIT, type RelatedPapersLimit } from "../api/r
 import { DEFAULT_SORT_BY, SORT_BY_LABELS, type SortBy } from "../api/related-papers-sort";
 import { extractArxivId } from "../lib/arxiv-id";
 import { extractKeywords } from "../lib/keywords";
+import { addNote, useHasNote } from "../lib/notes/store";
 import { RelationMap } from "./RelationMap";
 
 function LimitSelect({
@@ -204,6 +206,7 @@ export function PaperCard({
   const [recommendationsLimit, setRecommendationsLimit] = useState<RelatedPapersLimit>(DEFAULT_LIMIT);
   const [recommendationsSortBy, setRecommendationsSortBy] = useState<SortBy>("similarity");
   const [isMapOpen, setIsMapOpen] = useState(false);
+  const hasNote = useHasNote(arxivId);
 
   const citations = useExpandableFetch<{ references: RelatedPaper[]; citations: RelatedPaper[] }>(
     (id, limit, sortBy) =>
@@ -282,6 +285,32 @@ export function PaperCard({
         >
           {isMapOpen ? "関係マップを閉じる ▲" : "関係マップを見る ▼"}
         </button>
+        {arxivId &&
+          (hasNote ? (
+            <Link
+              href={`/notes?id=${encodeURIComponent(arxivId)}`}
+              className="ml-auto text-sm font-medium text-zinc-700 hover:underline dark:text-zinc-300"
+            >
+              ノートを開く →
+            </Link>
+          ) : (
+            <button
+              type="button"
+              onClick={() =>
+                addNote({
+                  arxivId,
+                  title: paper.title,
+                  authors: paper.authors,
+                  published: paper.published,
+                  summary: paper.summary,
+                  link: paper.link,
+                })
+              }
+              className="ml-auto rounded-md border border-zinc-300 px-2 py-0.5 text-sm font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            >
+              + ノートに追加
+            </button>
+          ))}
       </div>
 
       {isMapOpen && (

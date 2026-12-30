@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import type { Paper } from "./api/search/route";
 import { PaperCard } from "./components/PaperCard";
@@ -109,9 +110,14 @@ export default function Home() {
     <div className="flex min-h-screen flex-col items-center bg-zinc-50 px-4 py-12 font-sans dark:bg-black">
       <main className="flex w-full max-w-3xl flex-col gap-8">
         <div className="flex flex-col gap-2">
-          <h1 className="text-3xl font-semibold tracking-tight text-black dark:text-zinc-50">
-            paper-app
-          </h1>
+          <div className="flex items-baseline justify-between gap-4">
+            <h1 className="text-3xl font-semibold tracking-tight text-black dark:text-zinc-50">
+              paper-app
+            </h1>
+            <Link href="/notes" className="text-sm font-medium text-zinc-700 hover:underline dark:text-zinc-300">
+              読書ノート →
+            </Link>
+          </div>
           <p className="text-zinc-600 dark:text-zinc-400">
             arXivの論文をキーワードで検索します。
           </p>
